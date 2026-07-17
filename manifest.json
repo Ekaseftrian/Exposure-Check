@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Exposure Check",
+  "version": "1.1.0",
+  "description": "Pemeriksaan pasif untuk file dan endpoint sensitif yang terekspos pada situs yang Anda buka.",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["asset-collector.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Exposure Check",
+    "default_popup": "popup.html"
+  }
+}
