@@ -1,91 +1,101 @@
 <div align="center">
 
-# 🛡️ Exposure Check
+# Exposure Check
 
-**Low-impact exposure scanner untuk Chrome yang membantu menemukan file sensitif, source map, hardcoded secret, dan hidden endpoint pada website yang sedang dibuka.**
+**A low-impact Chrome extension for finding exposed sensitive files, directory listings, source maps, hardcoded secrets, and hidden endpoints on the site currently open in the browser.**
 
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Extension-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/)
 [![Manifest](https://img.shields.io/badge/Manifest-V3-0f172a)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
-[![Version](https://img.shields.io/badge/version-1.1.0-38bdf8)](./manifest.json)
+[![Version](https://img.shields.io/badge/version-1.3.0-38bdf8)](./manifest.json)
 [![JavaScript](https://img.shields.io/badge/JavaScript-Vanilla-F7DF1E?logo=javascript&logoColor=111827)](./background.js)
-[![Security](https://img.shields.io/badge/mode-Safe--Active%20Audit-22c55e)](#batas-keamanan)
+[![Security](https://img.shields.io/badge/mode-Safe--Active%20Audit-22c55e)](#safety-boundaries)
 
-<sub>Dibuat untuk security review pada aset milik sendiri atau yang telah memberikan izin pengujian.</sub>
+<sub>Built for security reviews of assets you own or have explicit permission to test.</sub>
 
 </div>
 
 ---
 
-## Kenapa Exposure Check?
+## Why Exposure Check?
 
-Kesalahan deployment sederhana dapat membuka `.env`, metadata Git, backup database, source map, atau credential yang tertanam di JavaScript. Exposure Check melakukan pemeriksaan ringan langsung dari browser dan memberikan hasil terverifikasi tanpa menjalankan eksploitasi.
+Simple deployment mistakes can expose `.env` files, Git metadata, database backups, directory indexes, source maps, or credentials embedded in JavaScript. Exposure Check performs lightweight checks directly from the browser and reports verified content signatures without attempting exploitation.
 
-- **Berjalan otomatis** ketika halaman selesai dimuat.
-- **False-positive aware** melalui baseline soft-404 dan signature konten.
-- **Privacy first** — nilai secret tidak ditampilkan atau disimpan.
-- **Same-origin only** untuk pemindaian bundle JavaScript.
-- **Ringan dan terbatas** melalui timeout, concurrency, dan batas ukuran response.
-- **Tanpa backend** dan tanpa pengiriman data ke server pihak ketiga.
+- **Automatic scanning** after a page finishes loading.
+- **False-positive awareness** through content signatures and a soft-404 baseline.
+- **Privacy first**: matched secret values and raw response bodies are never stored or displayed.
+- **Same-origin only** for JavaScript bundle inspection.
+- **Resource limits** for response size, timeout, and concurrency.
+- **No backend, analytics, telemetry, or third-party data transfer.**
 
-## Fitur
+## Features
 
 ### Sensitive path detection
 
-| Kategori | Checkpoint |
+| Category | Checkpoints |
 | --- | --- |
 | Source control | `.git/HEAD`, `.git/config`, `.svn/entries`, `.hg/requires` |
 | Environment | `.env`, `.env.backup` |
-| Configuration backup | `wp-config.php.bak`, `config.php.bak` |
-| Database dan archive | `database.sql`, `backup.zip` |
+| Configuration backups | `wp-config.php.bak`, `config.php.bak` |
+| Database and archives | `database.sql`, `backup.zip` |
 | Debug exposure | `phpinfo.php`, `server-status?auto` |
 | Workspace metadata | `.idea/workspace.xml`, `.vscode/settings.json`, `.gitignore` |
 | Fingerprinting | `composer.json`, `package.json` |
 | Discovery | `robots.txt`, `.well-known/security.txt` |
 
-Response tidak dianggap sebagai temuan hanya karena mendapatkan status `200`. Setiap checkpoint harus cocok dengan signature konten yang diharapkan.
+A `200 OK` status alone is never treated as a finding. Every checkpoint must match the expected content signature and must differ from the soft-404 baseline.
+
+### Directory listing detection
+
+Exposure Check checks the origin root for common Apache, nginx, IIS, and simple HTTP server directory indexes. A finding requires all of the following:
+
+- an `Index of /` or `Directory listing for /` title or heading;
+- at least two links;
+- a recognized autoindex marker such as `Parent Directory`, a sorting query, or a server footer.
+
+This combination prevents an ordinary page containing the phrase `Index of` from being reported solely because it returned `200 OK`.
 
 ### Soft-404 detection
 
-Setiap pemindaian membuat satu request ke path acak sebagai baseline. Kandidat temuan dibandingkan menggunakan:
+Each scan requests a randomized path as a baseline. Candidate responses are compared using:
 
 - HTTP status;
 - content type;
-- ukuran konten yang dinormalisasi;
-- kemiripan token response;
-- path dan identifier dinamis yang sudah dinormalisasi.
+- normalized response size;
+- response token similarity;
+- normalized dynamic paths and identifiers.
 
-Halaman yang selalu mengembalikan template `200 OK` untuk URL yang tidak tersedia akan diabaikan jika menyerupai baseline tersebut.
+Sites that return a generic `200 OK` page for missing URLs are ignored when the candidate resembles that baseline.
 
 ### JavaScript secret scanning
 
-Exposure Check menginventarisasi maksimal **15 bundle JavaScript same-origin** yang sudah dimuat halaman dan membaca maksimal **512 KB awal** dari setiap bundle.
+Exposure Check inventories up to **15 same-origin JavaScript bundles** already loaded by the page and reads at most the first **512 KB** of each bundle.
 
-Signature yang diperiksa:
+Signatures include:
 
-- AWS access key ID;
-- GitHub access token;
-- Stripe live secret key;
-- Slack token;
-- Google API key;
-- JSON Web Token;
-- private key;
-- credential pada URL;
-- assignment secret generik seperti `client_secret`, `api_key`, `access_token`, dan `password`.
+- AWS access key IDs;
+- GitHub access tokens;
+- Stripe live secret keys;
+- Slack tokens;
+- Google API keys;
+- JSON Web Tokens;
+- private keys;
+- credentials embedded in URLs;
+- generic assignments such as `client_secret`, `api_key`, `access_token`, and `password`.
 
 > [!IMPORTANT]
-> Hasil hanya menyimpan **jenis temuan dan path bundle**. Nilai credential yang cocok tidak pernah dimasukkan ke popup atau `chrome.storage`.
+> Findings store only the signature type and sanitized bundle path. The matched value is never added to the popup, report export, history, or `chrome.storage`.
 
-### Source map detector
+### Source map detection
 
-- Membaca deklarasi `sourceMappingURL` dari bundle.
-- Mendeteksi inline source map.
-- Mencoba fallback `<bundle>.map` ketika deklarasi tidak ditemukan.
-- Memvalidasi struktur source map melalui `version` dan `sources`.
-- Memberikan severity lebih tinggi ketika `sourcesContent` terdeteksi.
+- Reads `sourceMappingURL` declarations from bundles.
+- Detects inline source maps.
+- Tries `<bundle>.map` when no declaration exists.
+- Validates the `version` and `sources` structure.
+- Raises severity when `sourcesContent` is present.
 
 ### Hidden endpoint discovery
 
-Endpoint literal yang dicari mencakup:
+Recognized endpoint literals include:
 
 ```text
 /api/*       /v1/*        /v2/*
@@ -93,127 +103,159 @@ Endpoint literal yang dicari mencakup:
 /private/*   /debug/*     /auth/*
 ```
 
-Maksimal 12 endpoint disimpan per bundle. Query string dan fragment dibuang, sedangkan segmen path panjang yang menyerupai token diganti dengan `<redacted>`.
+Up to 12 endpoints are stored per bundle. Query strings and fragments are removed, while long token-like path segments are replaced with `<redacted>`.
 
-## Cara kerja
+### Verified details and confidence
+
+Each result card can be expanded to show:
+
+- a sanitized same-origin link;
+- the affected location or file;
+- the potential impact;
+- sanitized evidence without credential values or response content;
+- `High`, `Medium`, or `Low` confidence with a rationale.
+
+### Sanitized report export
+
+Results can be downloaded as JSON or Markdown. Reports include only approved metadata: origin, scan time, severity, confidence, finding type, sanitized URL/path, location, impact, and sanitized evidence.
+
+Credentials, cookies, query values, fragments, and raw response bodies are excluded.
+
+### Per-domain false-positive allowlist
+
+Use **Mark as false positive** in a finding’s details to hide that path/signature fingerprint only for the active origin. The allowlist is stored locally and can be reset from the popup.
+
+### Per-domain scan history
+
+Exposure Check stores up to 10 sanitized metadata snapshots for each origin. The latest scan is compared with the previous scan and findings are marked as:
+
+- **new**: the fingerprint was absent from the previous scan;
+- **unchanged**: the fingerprint is still present;
+- **no longer detected**: the previous fingerprint is absent from the latest scan.
+
+“No longer detected” describes the latest scan result and does not prove that the issue was permanently fixed. A timeout, network failure, or deployment change may also affect the result.
+
+## How it works
 
 ```mermaid
 flowchart LR
-    A["Tab HTTP/HTTPS aktif"] --> B["Baseline soft-404"]
-    A --> C["19 sensitive path checks"]
-    A --> D["Inventarisasi JavaScript"]
-    D --> E["Secret signatures"]
-    D --> F["Hidden endpoints"]
-    D --> G["Source maps"]
-    B --> H["Validasi dan klasifikasi"]
-    C --> H
-    E --> H
-    F --> H
-    G --> H
-    H --> I["Popup, badge, metadata cache"]
+    A["Active HTTP or HTTPS tab"] --> B["Soft-404 baseline"]
+    A --> C["Sensitive path checks"]
+    A --> D["Directory listing signature"]
+    A --> E["JavaScript inventory"]
+    E --> F["Secret signatures"]
+    E --> G["Hidden endpoints"]
+    E --> H["Source maps"]
+    B --> I["Validation and classification"]
+    C --> I
+    D --> I
+    F --> I
+    G --> I
+    H --> I
+    I --> J["Popup, badge, history, and sanitized export"]
 ```
 
-## Instalasi
+## Installation
 
 ### Load unpacked
 
-1. Clone atau download repository ini.
-2. Buka `chrome://extensions`.
-3. Aktifkan **Developer mode** di kanan atas.
-4. Klik **Load unpacked**.
-5. Pilih folder yang berisi `manifest.json`.
-6. Pin **Exposure Check** dari menu Extensions.
-7. Refresh tab website yang ingin diperiksa.
+1. Clone or download this repository.
+2. Open `chrome://extensions`.
+3. Enable **Developer mode**.
+4. Select **Load unpacked**.
+5. Choose the folder containing `manifest.json`.
+6. Pin **Exposure Check** from the Extensions menu.
+7. Refresh the page you want to scan.
 
-Chrome tidak menyuntikkan content script versi baru ke tab yang sudah terbuka. Setelah update atau reload extension, refresh halaman target sebelum memindai ulang.
+Chrome does not inject an updated content script into tabs that are already open. Refresh the target page after reloading or updating the extension.
 
-## Penggunaan
+## Usage
 
-1. Buka website yang termasuk dalam scope pengujian Anda.
-2. Tunggu halaman selesai dimuat; auto-scan aktif secara default.
-3. Klik ikon extension untuk melihat temuan.
-4. Gunakan **Pindai sekarang** untuk melewati cache dan menjalankan pemeriksaan ulang.
-5. Matikan toggle di header popup jika tidak ingin memindai otomatis.
+1. Open a website that is within your authorized testing scope.
+2. Wait for the page to finish loading; automatic scanning is enabled by default.
+3. Open the extension popup to review findings.
+4. Use **Scan now** to bypass the cache and run a fresh scan.
+5. Expand a finding to review its link, location, impact, evidence, and confidence.
+6. Export a sanitized JSON or Markdown report when needed.
 
-Badge extension memberikan ringkasan cepat:
+### Badge states
 
-| Badge | Arti |
+| Badge | Meaning |
 | --- | --- |
-| Angka merah | Terdapat temuan critical |
-| Angka oranye | Terdapat temuan risiko non-critical |
-| Centang hijau | Tidak ada exposure terverifikasi |
-| `…` | Pemindaian sedang berlangsung |
+| Red number | At least one critical finding |
+| Orange number | One or more non-critical risk findings |
+| Green check | No verified exposure found |
+| Ellipsis | Scan in progress |
 
 > [!NOTE]
-> Tidak adanya temuan bukan jaminan bahwa website bebas kerentanan. Tool ini berfokus pada exposure dan indikator pasif tertentu.
+> No findings does not guarantee that a site is free of vulnerabilities. Exposure Check focuses on a limited set of passive and low-impact exposure indicators.
 
-## Permission
+## Permissions
 
-| Permission | Alasan |
+| Permission | Purpose |
 | --- | --- |
-| `tabs` | Mengetahui tab aktif dan menjalankan scan setelah halaman selesai dimuat |
-| `storage` | Menyimpan konfigurasi auto-scan dan metadata hasil cache per origin |
-| `http://*/*`, `https://*/*` | Memeriksa endpoint pada origin website yang sedang dibuka |
+| `tabs` | Identifies the active tab and starts a scan after navigation completes |
+| `storage` | Stores automatic-scan settings, sanitized cache metadata, allowlists, and history |
+| `http://*/*`, `https://*/*` | Checks same-origin paths and assets on the active site |
 
-Extension tidak memiliki backend, analytics, telemetry, atau integrasi pihak ketiga.
+## Safety boundaries
 
-## Batas keamanan
+Exposure Check is intentionally limited to safe-active checks and passive JavaScript asset inspection:
 
-Exposure Check sengaja dibatasi sebagai safe-active audit tool dengan pengumpulan informasi pasif untuk aset JavaScript:
+- scans only the active tab’s origin;
+- sends no cookies or credentials (`credentials: omit`);
+- does not inspect cross-origin JavaScript bundles;
+- reads at most 8 KB from sensitive paths and 512 KB from JavaScript bundles;
+- uses a six-second timeout per request;
+- runs at most four path requests and three JavaScript requests concurrently;
+- does not crawl, brute-force, spray credentials, bypass authentication, or exploit findings;
+- never stores response bodies or matched secret values.
 
-- hanya memeriksa origin tab aktif;
-- tidak mengirim cookie atau credential (`credentials: omit`);
-- tidak memindai bundle JavaScript lintas origin;
-- maksimal 8 KB untuk sensitive path dan 512 KB untuk bundle JavaScript;
-- timeout enam detik per request;
-- maksimal empat path request dan tiga JavaScript request secara paralel;
-- tidak melakukan crawling, brute force, credential spraying, bypass autentikasi, atau eksploitasi;
-- isi response dan nilai secret tidak disimpan.
+Use this extension only on your own systems, labs, CTFs, bug bounty targets that allow these checks, or assets covered by written authorization. You are responsible for following the applicable scope and laws.
 
-Gunakan hanya pada sistem milik sendiri, lab, CTF, bug bounty yang mengizinkan, atau aset dengan izin tertulis. Pengguna bertanggung jawab memastikan aktivitasnya sesuai scope dan hukum yang berlaku.
-
-## Struktur project
+## Project structure
 
 ```text
 .
-├── manifest.json          # Manifest V3 dan permission
-├── background.js          # Scanner, signature, cache, dan badge
-├── asset-collector.js     # Inventarisasi script yang dimuat halaman
-├── popup.html             # Struktur popup
-├── popup.css              # Tema dan komponen visual
-├── popup.js               # State serta rendering hasil
-└── tests/
-    └── background.test.cjs
+|-- manifest.json          # Manifest V3 configuration and permissions
+|-- background.js          # Scanner, signatures, cache, history, and badge
+|-- asset-collector.js     # Inventory of scripts loaded by the page
+|-- popup.html             # Popup structure
+|-- popup.css              # Visual theme and components
+|-- popup.js               # Popup state and result rendering
+|-- report-utils.js        # Sanitized JSON and Markdown export
+`-- tests/
+    `-- background.test.cjs
 ```
 
-## Pengujian
+## Testing
 
-Project tidak membutuhkan dependency npm. Jalankan validasi dengan Node.js:
+The project has no npm dependencies. Validate it with Node.js:
 
 ```bash
 node --check background.js
 node --check popup.js
+node --check report-utils.js
 node --check asset-collector.js
-node tests/background.test.cjs
+node --test tests/background.test.cjs
 ```
 
-Output yang diharapkan:
+The test suite covers soft-404 comparison, directory listing signatures, secret placeholders, endpoint sanitization, report redaction, request timeouts, source maps, cache expiry, concurrency limits, confidence, history comparison, and per-domain allowlists.
 
-```text
-background tests: OK
-```
+## Contributing
 
+Issues and pull requests are welcome. New signatures should include:
 
-## Kontribusi
+1. a sanitized example;
+2. severity and confidence rationale;
+3. false-positive exclusions;
+4. tests proving detection and sanitization behavior.
 
-Issue dan pull request dipersilakan. Untuk signature baru, sertakan:
+Never post real credentials, client data, or production targets in a public issue.
 
-1. contoh pola yang sudah disanitasi;
-2. alasan severity;
-3. kasus false positive yang perlu dikecualikan;
-4. test yang membuktikan deteksi dan sanitasi bekerja.
+## License
 
-Hindari memasukkan credential nyata, data klien, atau target produksi ke issue publik.
+Exposure Check is released under the [MIT License](./LICENSE).
 
 ---
 

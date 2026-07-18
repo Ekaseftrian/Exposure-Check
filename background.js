@@ -96,6 +96,14 @@ const CHECKS = [
     test: ({ text }) => /(Total Accesses:|ServerVersion:|Scoreboard:)/i.test(text)
   },
   {
+    id: "directory-listing",
+    path: "/",
+    title: "Directory listing enabled",
+    severity: "medium",
+    checkpoint: "directory-listing",
+    test: ({ text }) => isDirectoryListing(text)
+  },
+  {
     id: "idea-workspace",
     path: "/.idea/workspace.xml",
     title: "IDE workspace metadata",
@@ -161,16 +169,17 @@ const MAX_SCRIPT_BYTES = 512 * 1024;
 const MAX_SCRIPTS = 15;
 const SCRIPT_CONCURRENCY = 3;
 const MAX_ENDPOINTS_PER_SCRIPT = 12;
+const HISTORY_LIMIT = 10;
 
 const SECRET_PATTERNS = [
-  { id: "private-key", title: "Private key tertanam", severity: "critical", regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+  { id: "private-key", title: "Embedded private key", severity: "critical", regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
   { id: "aws-key", title: "AWS access key ID", severity: "high", regex: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/ },
   { id: "github-token", title: "GitHub access token", severity: "critical", regex: /\bgh[pousr]_[A-Za-z0-9_]{20,255}\b/ },
   { id: "stripe-live", title: "Stripe live secret key", severity: "critical", regex: /\bsk_live_[A-Za-z0-9]{16,}\b/ },
   { id: "slack-token", title: "Slack token", severity: "critical", regex: /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/ },
-  { id: "google-api", title: "Google API key (cek restriction)", severity: "medium", regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { id: "jwt", title: "JWT tertanam", severity: "high", regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-  { id: "basic-auth", title: "Credential pada URL", severity: "high", regex: /https?:\/\/[^\s/'"<>:@]{2,64}:[^\s/'"<>@]{4,128}@/i }
+  { id: "google-api", title: "Google API key (review restrictions)", severity: "medium", regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { id: "jwt", title: "Embedded JWT", severity: "high", regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  { id: "basic-auth", title: "Credentials embedded in URL", severity: "high", regex: /https?:\/\/[^\s/'"<>:@]{2,64}:[^\s/'"<>@]{4,128}@/i }
 ];
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -210,17 +219,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
+  if (message?.type === "ignore-finding") {
+    ignoreFinding(message.origin, message.fingerprint, message.tabId)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "clear-ignored") {
+    clearIgnored(message.origin, message.tabId)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
 });
 
 async function getState(url) {
   const { autoScan = true } = await chrome.storage.local.get("autoScan");
   if (!isWebUrl(url)) return { autoScan, result: null };
-  return { autoScan, result: await getCached(new URL(url).origin) };
+  return { autoScan, result: await getStoredResult(new URL(url).origin) };
 }
 
 async function scanTab(tabId, url, force) {
-  if (!isWebUrl(url)) throw new Error("Halaman ini tidak dapat dipindai.");
+  if (!isWebUrl(url)) throw new Error("This page cannot be scanned.");
   const origin = new URL(url).origin;
+  const previous = await getStoredResult(origin);
   if (!force) {
     const cached = await getCached(origin);
     if (cached) {
@@ -232,24 +254,28 @@ async function scanTab(tabId, url, force) {
   await chrome.action.setBadgeText({ tabId, text: "…" }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ tabId, color: "#475569" }).catch(() => {});
 
-  const findings = [];
   const soft404 = await getSoft404Baseline(origin);
-  let cursor = 0;
-  const workers = Array.from({ length: CONCURRENCY }, async () => {
-    while (cursor < CHECKS.length) {
-      const check = CHECKS[cursor++];
-      const finding = await runCheck(origin, check, soft404);
-      if (finding) findings.push(finding);
-    }
-  });
-  await Promise.all(workers);
+  const pathFindings = await mapWithConcurrency(
+    CHECKS,
+    CONCURRENCY,
+    (check) => runCheck(origin, check, soft404)
+  );
+  const findings = pathFindings.filter(Boolean);
 
   const scriptUrls = await collectScriptUrls(tabId, origin);
   const scriptScan = await scanScripts(origin, scriptUrls, soft404);
   findings.push(...scriptScan.findings);
 
   const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4, positive: 5 };
-  findings.sort((a, b) => order[a.severity] - order[b.severity]);
+  const allFindings = findings
+    .map((finding) => enrichFinding(origin, finding))
+    .sort((a, b) => order[a.severity] - order[b.severity]);
+  const ignored = await getIgnoreRules(origin);
+  const visibleFindings = allFindings.filter((finding) => !ignored.has(finding.fingerprint));
+  const comparison = compareFindings(visibleFindings, previous?.findings || []);
+  for (const finding of visibleFindings) {
+    finding.changeStatus = comparison.newFingerprints.includes(finding.fingerprint) ? "new" : "unchanged";
+  }
   const result = {
     origin,
     scannedAt: Date.now(),
@@ -259,8 +285,12 @@ async function scanTab(tabId, url, force) {
     scriptsFound: scriptUrls.length,
     scriptsScanned: scriptScan.scriptsScanned,
     sourceMapsChecked: scriptScan.mapsChecked,
-    findings
+    ignoredCount: allFindings.length - visibleFindings.length,
+    comparison: publicComparison(comparison),
+    findings: visibleFindings,
+    allFindings
   };
+  result.history = await appendHistory(origin, result);
   await chrome.storage.local.set({ [cacheKey(origin)]: result });
   await updateBadge(tabId, result);
   return result;
@@ -299,6 +329,23 @@ function looksLikeSoft404(candidate, baseline) {
 
   const sizeRatio = Math.min(candidateText.length, baselineText.length) / Math.max(candidateText.length, baselineText.length);
   return sizeRatio > 0.88 && tokenSimilarity(candidateText, baselineText) > 0.86;
+}
+
+function isDirectoryListing(text) {
+  const sample = String(text || "").slice(0, 12000);
+  const hasHeading = /<(?:title|h1)>\s*(?:Index of|Directory listing for)\s+\/[^<]*<\/(?:title|h1)>/i.test(sample);
+  if (!hasHeading) return false;
+
+  const linkCount = (sample.match(/<a\s+[^>]*href\s*=/gi) || []).length;
+  const signatureCount = [
+    /Parent Directory|\[To Parent Directory\]/i,
+    /[?&]C=[NMSD];O=[AD]/i,
+    /<address>\s*(?:Apache|nginx)[^<]*Server/i,
+    /<hr>\s*<center>nginx<\/center>/i,
+    /Directory listing for\s+\//i
+  ].filter((pattern) => pattern.test(sample)).length;
+
+  return linkCount >= 2 && signatureCount >= 1;
 }
 
 function normalizeSoft404(text) {
@@ -344,22 +391,15 @@ async function collectScriptUrls(tabId, origin) {
 }
 
 async function scanScripts(origin, scriptUrls, soft404) {
-  const findings = [];
-  let cursor = 0;
-  let scriptsScanned = 0;
-  let mapsChecked = 0;
-
-  const workers = Array.from({ length: SCRIPT_CONCURRENCY }, async () => {
-    while (cursor < scriptUrls.length) {
-      const scriptUrl = scriptUrls[cursor++];
-      const result = await scanScript(origin, scriptUrl, soft404);
-      if (!result) continue;
-      scriptsScanned++;
-      mapsChecked += result.mapsChecked;
-      findings.push(...result.findings);
-    }
-  });
-  await Promise.all(workers);
+  const results = await mapWithConcurrency(
+    scriptUrls,
+    SCRIPT_CONCURRENCY,
+    (scriptUrl) => scanScript(origin, scriptUrl, soft404)
+  );
+  const completed = results.filter(Boolean);
+  const findings = completed.flatMap((result) => result.findings);
+  const scriptsScanned = completed.length;
+  const mapsChecked = completed.reduce((total, result) => total + result.mapsChecked, 0);
   return { findings, scriptsScanned, mapsChecked };
 }
 
@@ -379,7 +419,7 @@ async function scanScript(origin, scriptUrl, soft404) {
         title: pattern.title,
         severity: pattern.severity,
         checkpoint: "javascript-secret",
-        detail: "Nilai disembunyikan; periksa bundle dan rotasi credential bila valid."
+        detail: "The matched value is hidden; review the bundle and rotate the credential if it is valid."
       });
     }
   }
@@ -391,7 +431,7 @@ async function scanScript(origin, scriptUrl, soft404) {
       title: "Kemungkinan secret hardcoded",
       severity: "high",
       checkpoint: "javascript-secret",
-      detail: "Assignment credential literal terdeteksi; nilai tidak disimpan."
+      detail: "A literal credential assignment was detected; the value was not stored."
     });
   }
 
@@ -400,7 +440,7 @@ async function scanScript(origin, scriptUrl, soft404) {
     findings.push({
       id: "js-hidden-endpoints",
       path: scriptPath,
-      title: `${endpoints.length} hidden endpoint ditemukan`,
+      title: `${endpoints.length} hidden endpoint${endpoints.length === 1 ? "" : "s"} found`,
       severity: "info",
       checkpoint: "javascript-endpoint",
       detail: endpoints.join(", ")
@@ -451,10 +491,10 @@ async function detectSourceMap(origin, scriptUrl, text, soft404) {
       finding: {
         id: "inline-source-map",
         path: safePath(scriptUrl),
-        title: "Inline source map tersedia",
+        title: "Inline source map available",
         severity: "medium",
         checkpoint: "source-map",
-        detail: "Source map ditanam langsung di bundle JavaScript."
+        detail: "The source map is embedded directly in the JavaScript bundle."
       }
     };
   }
@@ -490,12 +530,238 @@ async function detectSourceMap(origin, scriptUrl, text, soft404) {
     finding: {
       id: "exposed-source-map",
       path: safePath(mapUrl.href),
-      title: embedded ? "Source map dengan source code" : "Source map publik",
+      title: embedded ? "Source map with source code" : "Public source map",
       severity: embedded ? "high" : "medium",
       checkpoint: "source-map",
-      detail: embedded ? "sourcesContent terdeteksi; isi source tidak disimpan." : "Daftar file sumber dapat diakses publik."
+      detail: embedded ? "sourcesContent was detected; source content was not stored." : "The source file list is publicly accessible."
     }
   };
+}
+
+function enrichFinding(origin, finding) {
+  const confidence = confidenceFor(finding);
+  return {
+    ...finding,
+    url: safeFindingUrl(origin, finding.path),
+    location: locationFor(finding),
+    impact: impactFor(finding),
+    evidence: evidenceFor(finding),
+    confidence: confidence.level,
+    confidenceReason: confidence.reason,
+    fingerprint: findingFingerprint(finding)
+  };
+}
+
+function confidenceFor(finding) {
+  if (finding.id === "js-hidden-endpoints") {
+    return { level: "low", reason: "The endpoint was found as a bundle literal, but this does not prove that it is active or sensitive." };
+  }
+  if (finding.id === "js-generic-secret") {
+    return { level: "medium", reason: "A literal credential assignment matched after common placeholders were excluded, but the credential type is not confirmed." };
+  }
+  if (finding.id === "inline-source-map") {
+    return { level: "medium", reason: "An inline source map declaration was found directly in the JavaScript bundle." };
+  }
+  if (finding.checkpoint === "javascript-secret") {
+    return { level: "high", reason: "A specific credential signature matched in a same-origin bundle; the value was intentionally not stored." };
+  }
+  if (finding.checkpoint === "source-map") {
+    return { level: "high", reason: "The same-origin source map was accessible and its version/sources structure was validated." };
+  }
+  if (finding.checkpoint === "directory-listing") {
+    return { level: "high", reason: "The page contains an index heading, multiple links, and a recognized autoindex server marker." };
+  }
+  return { level: "high", reason: "The same-origin response matched the expected content signature and differed from the soft-404 baseline." };
+}
+
+function locationFor(finding) {
+  if (finding.checkpoint === "javascript-secret" || finding.checkpoint === "javascript-endpoint") return "Public JavaScript bundle";
+  if (finding.checkpoint === "source-map") return "Source map JavaScript";
+  if (finding.checkpoint === "directory-listing") return "Public directory index at the scanned origin";
+  return "Public path on the scanned origin";
+}
+
+function impactFor(finding) {
+  const impacts = {
+    "source-control": "Repository metadata may reveal code structure, branches, remotes, or help reconstruct source files.",
+    secrets: "The configuration may contain credentials and should be restricted immediately; rotate valid credentials.",
+    backup: "A public backup may expose source code, configuration, or application data.",
+    debug: "Runtime and server details may support fingerprinting and follow-up attacks.",
+    metadata: "Workspace metadata may reveal project structure and developer information.",
+    discovery: "This information may assist asset discovery; verify that publication is intentional.",
+    fingerprint: "A public manifest reveals dependencies and versions that may support fingerprinting.",
+    "responsible-disclosure": "A security contact is available for responsible vulnerability disclosure.",
+    "javascript-secret": "Visitors may copy credentials from the bundle; review restrictions and rotate them when required.",
+    "javascript-endpoint": "Internal or undocumented endpoints may expand the attack surface.",
+    "source-map": "Source maps may reveal filenames, application structure, and sometimes original source code.",
+    "directory-listing": "Visitors can enumerate publicly listed files and directories, which may expose backups, logs, or internal artifacts."
+  };
+  return impacts[finding.checkpoint] || "Review this exposure and confirm that public access is required.";
+}
+
+function evidenceFor(finding) {
+  if (finding.checkpoint === "javascript-secret") return finding.detail || "A credential signature matched; the value was redacted.";
+  if (finding.checkpoint === "javascript-endpoint") return `Sanitized endpoints: ${finding.detail || "not available"}`;
+  if (finding.checkpoint === "source-map") return finding.detail || "The source map structure was verified.";
+  if (finding.checkpoint === "directory-listing") return "An index heading, multiple links, and a recognized autoindex marker were found.";
+  return `HTTP ${finding.status || 200}; content-type ${finding.contentType || "unknown"}; ${finding.checkpoint} signature matched.`;
+}
+
+function safeFindingUrl(origin, path) {
+  try {
+    const url = new URL(path || "/", origin);
+    if (url.origin !== origin || !/^https?:$/.test(url.protocol)) return origin;
+    url.username = "";
+    url.password = "";
+    url.hash = "";
+    for (const [key, value] of [...url.searchParams.entries()]) {
+      if (value) url.searchParams.set(key, "<redacted>");
+    }
+    return url.href.replace(/%3Credacted%3E/gi, "<redacted>");
+  } catch {
+    return origin;
+  }
+}
+
+function findingFingerprint(finding) {
+  return `${String(finding.id || "finding").slice(0, 80)}::${String(finding.path || "/").slice(0, 220)}`;
+}
+
+function compareFindings(current, previous) {
+  const currentMap = new Map(current.map((finding) => [finding.fingerprint || findingFingerprint(finding), finding]));
+  const previousMap = new Map(previous.map((finding) => [finding.fingerprint || findingFingerprint(finding), finding]));
+  const newFingerprints = [...currentMap.keys()].filter((key) => !previousMap.has(key));
+  const unchangedFingerprints = [...currentMap.keys()].filter((key) => previousMap.has(key));
+  const resolvedFindings = [...previousMap.entries()]
+    .filter(([key]) => !currentMap.has(key))
+    .map(([fingerprint, finding]) => ({
+      fingerprint,
+      title: finding.title,
+      path: finding.path,
+      severity: finding.severity
+    }));
+  return { newFingerprints, unchangedFingerprints, resolvedFindings };
+}
+
+function publicComparison(comparison) {
+  return {
+    new: comparison.newFingerprints.length,
+    unchanged: comparison.unchangedFingerprints.length,
+    resolved: comparison.resolvedFindings.length,
+    resolvedFindings: comparison.resolvedFindings.slice(0, 20)
+  };
+}
+
+async function appendHistory(origin, result) {
+  const key = historyKey(origin);
+  const stored = await chrome.storage.local.get(key);
+  const history = Array.isArray(stored[key]) ? stored[key] : [];
+  history.push({
+    scannedAt: result.scannedAt,
+    checked: result.checked,
+    findingCount: result.findings.length,
+    criticalCount: result.findings.filter((finding) => finding.severity === "critical").length,
+    findings: result.findings.map(historyFinding)
+  });
+  const trimmed = history.slice(-HISTORY_LIMIT);
+  await chrome.storage.local.set({ [key]: trimmed });
+  return trimmed.slice().reverse();
+}
+
+function historyFinding(finding) {
+  return {
+    fingerprint: finding.fingerprint,
+    id: finding.id,
+    title: finding.title,
+    path: finding.path,
+    severity: finding.severity,
+    confidence: finding.confidence
+  };
+}
+
+async function getIgnoreRules(origin) {
+  const key = ignoreKey(origin);
+  const stored = await chrome.storage.local.get(key);
+  return new Set(Array.isArray(stored[key]) ? stored[key] : []);
+}
+
+async function ignoreFinding(origin, fingerprint, tabId) {
+  if (!isWebUrl(origin) || typeof fingerprint !== "string") throw new Error("Invalid finding.");
+  const result = await getStoredResult(origin);
+  if (!result) throw new Error("Scan result not found.");
+  const allFindings = result.allFindings || result.findings || [];
+  if (!allFindings.some((finding) => (finding.fingerprint || findingFingerprint(finding)) === fingerprint)) {
+    throw new Error("The finding is no longer available.");
+  }
+
+  const key = ignoreKey(origin);
+  const rules = await getIgnoreRules(origin);
+  rules.add(fingerprint);
+  const findings = allFindings.filter((finding) => !rules.has(finding.fingerprint || findingFingerprint(finding)));
+  const ignoredFinding = allFindings.find((finding) => (finding.fingerprint || findingFingerprint(finding)) === fingerprint);
+  const comparison = { ...(result.comparison || {}) };
+  if (ignoredFinding?.changeStatus === "new") comparison.new = Math.max(0, (comparison.new || 0) - 1);
+  if (ignoredFinding?.changeStatus === "unchanged") comparison.unchanged = Math.max(0, (comparison.unchanged || 0) - 1);
+  const history = Array.isArray(result.history) ? result.history.map((entry) => ({ ...entry })) : [];
+  if (history[0]?.scannedAt === result.scannedAt) {
+    history[0].findingCount = findings.length;
+    history[0].criticalCount = findings.filter((finding) => finding.severity === "critical").length;
+    history[0].findings = findings.map(historyFinding);
+  }
+  const updated = {
+    ...result,
+    findings,
+    ignoredCount: allFindings.length - findings.length,
+    comparison,
+    history
+  };
+  const historyAscending = history.slice().reverse();
+  await chrome.storage.local.set({
+    [key]: [...rules],
+    [cacheKey(origin)]: updated,
+    [historyKey(origin)]: historyAscending
+  });
+  if (Number.isInteger(tabId)) await updateBadge(tabId, updated);
+  return updated;
+}
+
+async function clearIgnored(origin, tabId) {
+  if (!isWebUrl(origin)) throw new Error("Invalid origin.");
+  const result = await getStoredResult(origin);
+  if (!result) throw new Error("Scan result not found.");
+  const findings = (result.allFindings || result.findings || []).map((finding) => ({ ...finding }));
+  const history = Array.isArray(result.history) ? result.history.map((entry) => ({ ...entry })) : [];
+  const rawComparison = compareFindings(findings, history[1]?.findings || []);
+  for (const finding of findings) {
+    finding.changeStatus = rawComparison.newFingerprints.includes(finding.fingerprint) ? "new" : "unchanged";
+  }
+  const comparison = publicComparison(rawComparison);
+  if (history[0]?.scannedAt === result.scannedAt) {
+    history[0].findingCount = findings.length;
+    history[0].criticalCount = findings.filter((finding) => finding.severity === "critical").length;
+    history[0].findings = findings.map(historyFinding);
+  }
+  const updated = { ...result, findings, ignoredCount: 0, comparison, history };
+  await chrome.storage.local.set({
+    [ignoreKey(origin)]: [],
+    [cacheKey(origin)]: updated,
+    [historyKey(origin)]: history.slice().reverse()
+  });
+  if (Number.isInteger(tabId)) await updateBadge(tabId, updated);
+  return updated;
+}
+
+async function mapWithConcurrency(items, limit, task) {
+  const output = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, limit), Math.max(1, items.length));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      output[index] = await task(items[index], index);
+    }
+  }));
+  return output;
 }
 
 function safePath(url) {
@@ -506,9 +772,9 @@ function safePath(url) {
   }
 }
 
-async function fetchLimited(url, limit) {
+async function fetchLimited(url, limit, timeout = REQUEST_TIMEOUT) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+  const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch(url, {
       method: "GET",
@@ -560,17 +826,29 @@ async function updateBadge(tabId, result) {
   const color = risks.some((item) => item.severity === "critical") ? "#b91c1c" : risks.length ? "#b45309" : "#15803d";
   await chrome.action.setBadgeText({ tabId, text }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(() => {});
-  await chrome.action.setTitle({ tabId, title: risks.length ? `${risks.length} potensi exposure ditemukan` : "Tidak ada exposure terverifikasi" }).catch(() => {});
+  await chrome.action.setTitle({ tabId, title: risks.length ? `${risks.length} potential exposure${risks.length === 1 ? "" : "s"} found` : "No verified exposure found" }).catch(() => {});
 }
 
 async function getCached(origin) {
-  const stored = await chrome.storage.local.get(cacheKey(origin));
-  const result = stored[cacheKey(origin)];
+  const result = await getStoredResult(origin);
   return result && Date.now() - result.scannedAt < CACHE_TTL ? result : null;
+}
+
+async function getStoredResult(origin) {
+  const stored = await chrome.storage.local.get(cacheKey(origin));
+  return stored[cacheKey(origin)] || null;
 }
 
 function cacheKey(origin) {
   return `scan:${origin}`;
+}
+
+function historyKey(origin) {
+  return `history:${origin}`;
+}
+
+function ignoreKey(origin) {
+  return `ignore:${origin}`;
 }
 
 function isWebUrl(url) {
