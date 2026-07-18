@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="id">
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,10 +16,10 @@
         </div>
         <div class="heading">
           <h1>Exposure Check</h1>
-          <p id="origin" class="origin">Memuat situs…</p>
+          <p id="origin" class="origin">Loading site...</p>
         </div>
-        <label class="toggle" title="Pindai otomatis saat situs dibuka">
-          <input id="autoScan" type="checkbox" aria-label="Pindai otomatis">
+        <label class="toggle" title="Scan automatically when a site opens">
+          <input id="autoScan" type="checkbox" aria-label="Automatic scanning">
           <span aria-hidden="true"></span>
         </label>
       </header>
@@ -27,8 +27,8 @@
       <section id="summary" class="summary" aria-live="polite">
         <div id="summaryIcon" class="summary-icon" aria-hidden="true"></div>
         <div>
-          <strong id="summaryTitle">Menyiapkan pemeriksaan</strong>
-          <p id="summaryText">Mencari hasil terakhir untuk domain ini.</p>
+          <strong id="summaryTitle">Preparing scan</strong>
+          <p id="summaryText">Looking for the latest result for this domain.</p>
         </div>
       </section>
 
@@ -36,23 +36,41 @@
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
         </svg>
-        <span>Pindai sekarang</span>
+        <span>Scan now</span>
       </button>
+
+      <div class="report-actions" aria-label="Export a sanitized report">
+        <button id="exportJson" class="secondary" type="button" disabled>Download JSON</button>
+        <button id="exportMarkdown" class="secondary" type="button" disabled>Download Markdown</button>
+      </div>
+      <button id="resetIgnored" class="reset-ignored" type="button" hidden>Restore ignored findings</button>
+
+      <section id="historySection" class="history" aria-labelledby="historyTitle" hidden>
+        <div class="section-title">
+          <h2 id="historyTitle">Changes since the previous scan</h2>
+          <span id="historyCount" class="count">0 scans</span>
+        </div>
+        <div id="comparison" class="comparison" aria-label="Ringkasan perubahan"></div>
+        <div id="historyList" class="history-list"></div>
+      </section>
 
       <section class="results" aria-labelledby="resultsTitle">
         <div class="section-title">
-          <h2 id="resultsTitle">Hasil terverifikasi</h2>
-          <span id="checkedCount" class="count">0 endpoint</span>
+          <h2 id="resultsTitle">Verified findings</h2>
+          <span id="checkedCount" class="count">0 endpoints</span>
         </div>
         <div id="resultList" class="result-list">
-          <div class="empty">Belum ada hasil pemindaian.</div>
+          <div class="empty">No scan results yet.</div>
         </div>
       </section>
 
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
       <footer>
-        Hanya untuk aset yang Anda miliki atau telah diizinkan untuk diuji. Isi file sensitif tidak disimpan atau ditampilkan.
+        Use only on assets you own or are authorized to test. Sensitive file contents are never stored or displayed.
       </footer>
     </main>
+    <script src="report-utils.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
