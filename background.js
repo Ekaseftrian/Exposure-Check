@@ -168,8 +168,19 @@ const CONCURRENCY = 4;
 const MAX_SCRIPT_BYTES = 512 * 1024;
 const MAX_SCRIPTS = 15;
 const SCRIPT_CONCURRENCY = 3;
-const MAX_ENDPOINTS_PER_SCRIPT = 12;
+const MAX_ENDPOINTS_PER_SCRIPT = 250;
+const MAX_ENDPOINT_CATALOG = 2000;
+const MAX_SUBDOMAINS = 5;
 const HISTORY_LIMIT = 10;
+
+const MULTI_LEVEL_SUFFIXES = new Set([
+  "co.id", "or.id", "ac.id", "go.id", "web.id", "sch.id",
+  "co.uk", "org.uk", "ac.uk", "gov.uk",
+  "com.au", "net.au", "org.au", "co.nz", "com.sg", "com.my",
+  "co.jp", "co.kr", "com.br", "com.mx", "co.za",
+  "github.io", "pages.dev", "vercel.app", "netlify.app", "appspot.com",
+  "herokuapp.com", "cloudfront.net"
+]);
 
 const SECRET_PATTERNS = [
   { id: "private-key", title: "Embedded private key", severity: "critical", regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
@@ -183,8 +194,9 @@ const SECRET_PATTERNS = [
 ];
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const { autoScan } = await chrome.storage.local.get("autoScan");
+  const { autoScan, scanSubdomains } = await chrome.storage.local.get(["autoScan", "scanSubdomains"]);
   if (typeof autoScan !== "boolean") await chrome.storage.local.set({ autoScan: true });
+  if (typeof scanSubdomains !== "boolean") await chrome.storage.local.set({ scanSubdomains: false });
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
@@ -219,6 +231,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
+  if (message?.type === "set-scan-subdomains") {
+    chrome.storage.local.set({ scanSubdomains: Boolean(message.value) })
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "clear-endpoint-catalog") {
+    clearEndpointCatalog(message.scopeRoot)
+      .then(() => sendResponse({ ok: true, endpoints: [] }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message?.type === "ignore-finding") {
     ignoreFinding(message.origin, message.fingerprint, message.tabId)
       .then((result) => sendResponse({ ok: true, result }))
@@ -234,14 +258,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function getState(url) {
-  const { autoScan = true } = await chrome.storage.local.get("autoScan");
-  if (!isWebUrl(url)) return { autoScan, result: null };
-  return { autoScan, result: await getStoredResult(new URL(url).origin) };
+  const { autoScan = true, scanSubdomains = false } = await chrome.storage.local.get(["autoScan", "scanSubdomains"]);
+  if (!isWebUrl(url)) return { autoScan, scanSubdomains, result: null, endpoints: [] };
+  const parsed = new URL(url);
+  const scopeRoot = getScopeRoot(parsed.hostname);
+  return {
+    autoScan,
+    scanSubdomains,
+    scopeRoot,
+    result: await getStoredResult(parsed.origin),
+    endpoints: await getEndpointCatalog(scopeRoot)
+  };
 }
 
 async function scanTab(tabId, url, force) {
   if (!isWebUrl(url)) throw new Error("This page cannot be scanned.");
-  const origin = new URL(url).origin;
+  const parsedUrl = new URL(url);
+  const origin = parsedUrl.origin;
+  const scopeRoot = getScopeRoot(parsedUrl.hostname);
   const previous = await getStoredResult(origin);
   if (!force) {
     const cached = await getCached(origin);
@@ -254,17 +288,34 @@ async function scanTab(tabId, url, force) {
   await chrome.action.setBadgeText({ tabId, text: "…" }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ tabId, color: "#475569" }).catch(() => {});
 
-  const soft404 = await getSoft404Baseline(origin);
-  const pathFindings = await mapWithConcurrency(
-    CHECKS,
-    CONCURRENCY,
-    (check) => runCheck(origin, check, soft404)
+  const { scanSubdomains = false } = await chrome.storage.local.get("scanSubdomains");
+  const pageAssets = await collectPageAssets(tabId);
+  const targetOrigins = buildTargetOrigins(origin, pageAssets.discoveredUrls, scopeRoot, scanSubdomains);
+  const originScans = await mapWithConcurrency(
+    targetOrigins,
+    2,
+    async (targetOrigin) => {
+      const soft404 = await getSoft404Baseline(targetOrigin);
+      if (!soft404 && targetOrigin !== origin) {
+        return { targetOrigin, soft404: null, reachable: false, findings: [] };
+      }
+      const pathFindings = await mapWithConcurrency(
+        CHECKS,
+        CONCURRENCY,
+        (check) => runCheck(targetOrigin, check, soft404)
+      );
+      return { targetOrigin, soft404, reachable: true, findings: pathFindings.filter(Boolean) };
+    }
   );
-  const findings = pathFindings.filter(Boolean);
+  const findings = originScans.flatMap((scan) => scan.findings);
+  const soft404ByOrigin = new Map(originScans.map((scan) => [scan.targetOrigin, scan.soft404]));
+  const scannedOrigins = originScans.filter((scan) => scan.reachable).map((scan) => scan.targetOrigin);
 
-  const scriptUrls = await collectScriptUrls(tabId, origin);
-  const scriptScan = await scanScripts(origin, scriptUrls, soft404);
+  const scriptUrls = collectScriptUrls(pageAssets, origin, scopeRoot, scanSubdomains);
+  const scriptScan = await scanScripts(scopeRoot, scriptUrls, soft404ByOrigin);
   findings.push(...scriptScan.findings);
+  const runtimeEndpoints = endpointRecordsFromUrls(pageAssets.runtimeEndpoints, scopeRoot, "runtime");
+  const endpointCatalog = await mergeEndpointCatalog(scopeRoot, [...runtimeEndpoints, ...scriptScan.endpoints]);
 
   const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4, positive: 5 };
   const allFindings = findings
@@ -278,13 +329,20 @@ async function scanTab(tabId, url, force) {
   }
   const result = {
     origin,
+    scopeRoot,
     scannedAt: Date.now(),
-    checked: CHECKS.length + 1 + scriptScan.scriptsScanned + scriptScan.mapsChecked,
-    pathChecks: CHECKS.length,
+    checked: targetOrigins.length + scannedOrigins.length * CHECKS.length + scriptScan.scriptsScanned + scriptScan.mapsChecked,
+    pathChecks: scannedOrigins.length * CHECKS.length,
     soft404Checked: true,
+    subdomainScanEnabled: Boolean(scanSubdomains),
+    subdomainsDiscovered: discoveredOrigins(pageAssets.discoveredUrls, scopeRoot, origin).length,
+    subdomainsScanned: scannedOrigins.filter((targetOrigin) => targetOrigin !== origin).length,
+    scannedOrigins,
     scriptsFound: scriptUrls.length,
     scriptsScanned: scriptScan.scriptsScanned,
     sourceMapsChecked: scriptScan.mapsChecked,
+    endpointCount: endpointCatalog.length,
+    endpointsDiscoveredThisScan: runtimeEndpoints.length + scriptScan.endpoints.length,
     ignoredCount: allFindings.length - visibleFindings.length,
     comparison: publicComparison(comparison),
     findings: visibleFindings,
@@ -293,7 +351,7 @@ async function scanTab(tabId, url, force) {
   result.history = await appendHistory(origin, result);
   await chrome.storage.local.set({ [cacheKey(origin)]: result });
   await updateBadge(tabId, result);
-  return result;
+  return { ...result, endpointCatalog };
 }
 
 async function runCheck(origin, check, soft404) {
@@ -306,6 +364,7 @@ async function runCheck(origin, check, soft404) {
   return {
     id: check.id,
     path: check.path,
+    targetOrigin: origin,
     title: check.title,
     severity: check.severity,
     checkpoint: check.checkpoint,
@@ -369,17 +428,24 @@ function tokenSimilarity(left, right) {
   return intersection / (a.size + b.size - intersection);
 }
 
-async function collectScriptUrls(tabId, origin) {
+async function collectPageAssets(tabId) {
   const response = await chrome.tabs.sendMessage(tabId, { type: "collect-script-assets" }).catch(() => null);
-  if (!response?.urls) return [];
+  return {
+    urls: Array.isArray(response?.urls) ? response.urls : [],
+    discoveredUrls: Array.isArray(response?.discoveredUrls) ? response.discoveredUrls : [],
+    runtimeEndpoints: Array.isArray(response?.runtimeEndpoints) ? response.runtimeEndpoints : []
+  };
+}
 
+function collectScriptUrls(pageAssets, origin, scopeRoot, includeSubdomains) {
   const urls = [];
   const seen = new Set();
-  for (const rawUrl of response.urls) {
+  for (const rawUrl of pageAssets.urls) {
     try {
       const url = new URL(rawUrl);
       url.hash = "";
-      if (url.origin !== origin || !/^https?:$/.test(url.protocol) || seen.has(url.href)) continue;
+      const allowed = includeSubdomains ? isHostInScope(url.hostname, scopeRoot) : url.origin === origin;
+      if (!allowed || !/^https?:$/.test(url.protocol) || seen.has(url.href)) continue;
       seen.add(url.href);
       urls.push(url.href);
       if (urls.length >= MAX_SCRIPTS) break;
@@ -390,23 +456,48 @@ async function collectScriptUrls(tabId, origin) {
   return urls;
 }
 
-async function scanScripts(origin, scriptUrls, soft404) {
+function discoveredOrigins(rawUrls, scopeRoot, currentOrigin) {
+  const origins = new Map();
+  const currentHost = new URL(currentOrigin).hostname;
+  for (const rawUrl of rawUrls || []) {
+    try {
+      const url = new URL(rawUrl);
+      if (!/^https?:$/.test(url.protocol) || !isHostInScope(url.hostname, scopeRoot) || url.hostname === currentHost) continue;
+      const previous = origins.get(url.hostname);
+      if (!previous || (previous.startsWith("http://") && url.protocol === "https:")) {
+        origins.set(url.hostname, url.origin);
+      }
+    } catch {
+      // Ignore malformed and non-network URLs.
+    }
+  }
+  return [...origins.values()].sort();
+}
+
+function buildTargetOrigins(origin, rawUrls, scopeRoot, includeSubdomains) {
+  if (!includeSubdomains) return [origin];
+  return [origin, ...discoveredOrigins(rawUrls, scopeRoot, origin).slice(0, MAX_SUBDOMAINS)];
+}
+
+async function scanScripts(scopeRoot, scriptUrls, soft404ByOrigin) {
   const results = await mapWithConcurrency(
     scriptUrls,
     SCRIPT_CONCURRENCY,
-    (scriptUrl) => scanScript(origin, scriptUrl, soft404)
+    (scriptUrl) => scanScript(scopeRoot, scriptUrl, soft404ByOrigin.get(new URL(scriptUrl).origin))
   );
   const completed = results.filter(Boolean);
   const findings = completed.flatMap((result) => result.findings);
+  const endpoints = completed.flatMap((result) => result.endpoints);
   const scriptsScanned = completed.length;
   const mapsChecked = completed.reduce((total, result) => total + result.mapsChecked, 0);
-  return { findings, scriptsScanned, mapsChecked };
+  return { findings, endpoints, scriptsScanned, mapsChecked };
 }
 
-async function scanScript(origin, scriptUrl, soft404) {
+async function scanScript(scopeRoot, scriptUrl, soft404) {
+  const scriptOrigin = new URL(scriptUrl).origin;
   const asset = await fetchLimited(scriptUrl, MAX_SCRIPT_BYTES);
   if (!asset || !(asset.status === 200 || asset.status === 206)) return null;
-  if (new URL(asset.finalUrl).origin !== origin) return null;
+  if (new URL(asset.finalUrl).origin !== scriptOrigin) return null;
   if (looksLikeSoft404(asset, soft404)) return null;
 
   const scriptPath = safePath(scriptUrl);
@@ -435,7 +526,7 @@ async function scanScript(origin, scriptUrl, soft404) {
     });
   }
 
-  const endpoints = extractHiddenEndpoints(asset.text, origin);
+  const endpoints = extractEndpointRecords(asset.text, scriptOrigin, scopeRoot, scriptPath);
   if (endpoints.length) {
     findings.push({
       id: "js-hidden-endpoints",
@@ -443,13 +534,17 @@ async function scanScript(origin, scriptUrl, soft404) {
       title: `${endpoints.length} hidden endpoint${endpoints.length === 1 ? "" : "s"} found`,
       severity: "info",
       checkpoint: "javascript-endpoint",
-      detail: endpoints.join(", ")
+      detail: endpoints.slice(0, 20).map((endpoint) => `${endpoint.host}${endpoint.path}`).join(", ")
     });
   }
 
-  const sourceMap = await detectSourceMap(origin, scriptUrl, asset.text, soft404);
+  const sourceMap = await detectSourceMap(scriptOrigin, scriptUrl, asset.text, soft404);
   if (sourceMap.finding) findings.push(sourceMap.finding);
-  return { findings, mapsChecked: sourceMap.checked };
+  return {
+    findings: findings.map((finding) => ({ ...finding, targetOrigin: scriptOrigin })),
+    endpoints,
+    mapsChecked: sourceMap.checked
+  };
 }
 
 function hasGenericHardcodedSecret(text) {
@@ -463,24 +558,61 @@ function hasGenericHardcodedSecret(text) {
   return false;
 }
 
-function extractHiddenEndpoints(text, origin) {
-  const output = new Set();
-  const regex = /["'`]((?:https?:\/\/[^\s"'`<>]+)|(?:\/(?:api|v\d+|graphql|admin|internal|private|debug|auth)(?:\/[^\s"'`<>?#]*)?)(?:[?#][^\s"'`<>]*)?)["'`]/gi;
+function extractEndpointRecords(text, origin, scopeRoot, sourcePath = "") {
+  const output = new Map();
+  const regex = /["'`]((?:https?:\/\/[^\s"'`<>]+)|(?:(?:\/|\.\.?\/)?(?:api|v\d+|graphql|admin|internal|private|debug|auth)(?:\/[^\s"'`<>?#]*)?)(?:[?#][^\s"'`<>]*)?)["'`]/gi;
   let match;
   while ((match = regex.exec(text)) && output.size < MAX_ENDPOINTS_PER_SCRIPT) {
     try {
       const url = new URL(match[1], origin);
-      if (url.origin !== origin) continue;
-      const path = url.pathname
-        .replace(/[^\x20-\x7E]/g, "")
-        .replace(/(^|\/)[A-Za-z0-9_-]{24,}(?=\/|$)/g, "$1<redacted>")
-        .slice(0, 180);
-      if (path.length > 1) output.add(path);
+      if (!isHostInScope(url.hostname, scopeRoot)) continue;
+      const record = endpointRecord(url, "javascript", sourcePath);
+      if (record) output.set(record.url, record);
     } catch {
       // Ignore dynamic template fragments and malformed URLs.
     }
   }
-  return [...output];
+  return [...output.values()];
+}
+
+function extractHiddenEndpoints(text, origin) {
+  const parsed = new URL(origin);
+  return extractEndpointRecords(text, origin, getScopeRoot(parsed.hostname))
+    .filter((endpoint) => endpoint.origin === parsed.origin)
+    .map((endpoint) => endpoint.path);
+}
+
+function endpointRecordsFromUrls(rawUrls, scopeRoot, source) {
+  const output = new Map();
+  for (const rawUrl of rawUrls || []) {
+    try {
+      const url = new URL(rawUrl);
+      if (!isHostInScope(url.hostname, scopeRoot)) continue;
+      const record = endpointRecord(url, source);
+      if (record) output.set(record.url, record);
+    } catch {
+      // Ignore malformed runtime entries.
+    }
+  }
+  return [...output.values()];
+}
+
+function endpointRecord(url, source, sourcePath = "") {
+  if (!/^https?:$/.test(url.protocol)) return null;
+  const path = url.pathname
+    .replace(/[^\x20-\x7E]/g, "")
+    .replace(/(^|\/)[A-Za-z0-9_-]{24,}(?=\/|$)/g, "$1<redacted>")
+    .slice(0, 300);
+  if (!path || path === "/") return null;
+  const safeOrigin = `${url.protocol}//${url.host}`;
+  return {
+    url: `${safeOrigin}${path}`,
+    origin: safeOrigin,
+    host: url.hostname.toLowerCase(),
+    path,
+    source,
+    sourcePath: String(sourcePath || "").slice(0, 220)
+  };
 }
 
 async function detectSourceMap(origin, scriptUrl, text, soft404) {
@@ -540,9 +672,10 @@ async function detectSourceMap(origin, scriptUrl, text, soft404) {
 
 function enrichFinding(origin, finding) {
   const confidence = confidenceFor(finding);
+  const findingOrigin = finding.targetOrigin || origin;
   return {
     ...finding,
-    url: safeFindingUrl(origin, finding.path),
+    url: safeFindingUrl(findingOrigin, finding.path),
     location: locationFor(finding),
     impact: impactFor(finding),
     evidence: evidenceFor(finding),
@@ -575,10 +708,16 @@ function confidenceFor(finding) {
 }
 
 function locationFor(finding) {
-  if (finding.checkpoint === "javascript-secret" || finding.checkpoint === "javascript-endpoint") return "Public JavaScript bundle";
-  if (finding.checkpoint === "source-map") return "Source map JavaScript";
-  if (finding.checkpoint === "directory-listing") return "Public directory index at the scanned origin";
-  return "Public path on the scanned origin";
+  let host = "";
+  try {
+    host = finding.targetOrigin ? ` on ${new URL(finding.targetOrigin).hostname}` : "";
+  } catch {
+    host = "";
+  }
+  if (finding.checkpoint === "javascript-secret" || finding.checkpoint === "javascript-endpoint") return `Public JavaScript bundle${host}`;
+  if (finding.checkpoint === "source-map") return `JavaScript source map${host}`;
+  if (finding.checkpoint === "directory-listing") return `Public directory index${host}`;
+  return `Public path${host}`;
 }
 
 function impactFor(finding) {
@@ -624,7 +763,7 @@ function safeFindingUrl(origin, path) {
 }
 
 function findingFingerprint(finding) {
-  return `${String(finding.id || "finding").slice(0, 80)}::${String(finding.path || "/").slice(0, 220)}`;
+  return `${String(finding.id || "finding").slice(0, 80)}::${String(finding.targetOrigin || "").slice(0, 220)}::${String(finding.path || "/").slice(0, 220)}`;
 }
 
 function compareFindings(current, previous) {
@@ -674,6 +813,7 @@ function historyFinding(finding) {
     id: finding.id,
     title: finding.title,
     path: finding.path,
+    targetOrigin: finding.targetOrigin,
     severity: finding.severity,
     confidence: finding.confidence
   };
@@ -839,6 +979,63 @@ async function getStoredResult(origin) {
   return stored[cacheKey(origin)] || null;
 }
 
+function getScopeRoot(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!host || host === "localhost" || host.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return host;
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 2) return host;
+  const suffix = parts.slice(-2).join(".");
+  return parts.slice(MULTI_LEVEL_SUFFIXES.has(suffix) ? -3 : -2).join(".");
+}
+
+function isHostInScope(hostname, scopeRoot) {
+  const host = String(hostname || "").toLowerCase().replace(/\.$/, "");
+  const root = String(scopeRoot || "").toLowerCase().replace(/\.$/, "");
+  return Boolean(root) && (host === root || host.endsWith(`.${root}`));
+}
+
+async function getEndpointCatalog(scopeRoot) {
+  if (!scopeRoot) return [];
+  const key = endpointCatalogKey(scopeRoot);
+  const stored = await chrome.storage.local.get(key);
+  return Array.isArray(stored[key]) ? stored[key] : [];
+}
+
+async function mergeEndpointCatalog(scopeRoot, records) {
+  const existing = await getEndpointCatalog(scopeRoot);
+  const catalog = new Map(existing.map((record) => [record.url, record]));
+  const uniqueIncoming = new Map((records || []).filter((record) => record?.url).map((record) => [record.url, record]));
+  const now = Date.now();
+
+  for (const record of uniqueIncoming.values()) {
+    const previous = catalog.get(record.url);
+    const sources = new Set([...(previous?.sources || []), record.source].filter(Boolean));
+    const sourcePaths = new Set([...(previous?.sourcePaths || []), record.sourcePath].filter(Boolean));
+    catalog.set(record.url, {
+      url: record.url,
+      origin: record.origin,
+      host: record.host,
+      path: record.path,
+      sources: [...sources].slice(0, 10),
+      sourcePaths: [...sourcePaths].slice(0, 10),
+      firstSeen: previous?.firstSeen || now,
+      lastSeen: now,
+      seenCount: (previous?.seenCount || 0) + 1
+    });
+  }
+
+  const updated = [...catalog.values()]
+    .sort((left, right) => right.lastSeen - left.lastSeen || left.url.localeCompare(right.url))
+    .slice(0, MAX_ENDPOINT_CATALOG);
+  await chrome.storage.local.set({ [endpointCatalogKey(scopeRoot)]: updated });
+  return updated;
+}
+
+async function clearEndpointCatalog(scopeRoot) {
+  if (!scopeRoot || !/^[a-z0-9.:[\]-]+$/i.test(scopeRoot)) throw new Error("Invalid endpoint scope.");
+  await chrome.storage.local.set({ [endpointCatalogKey(scopeRoot)]: [] });
+}
+
 function cacheKey(origin) {
   return `scan:${origin}`;
 }
@@ -849,6 +1046,10 @@ function historyKey(origin) {
 
 function ignoreKey(origin) {
   return `ignore:${origin}`;
+}
+
+function endpointCatalogKey(scopeRoot) {
+  return `endpoints:${scopeRoot}`;
 }
 
 function isWebUrl(url) {

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Exposure Check",
-  "version": "1.3.0",
-  "description": "A low-impact scanner for exposed sensitive files, source maps, secrets, endpoints, and directory listings.",
+  "version": "1.4.0",
+  "description": "A low-impact scanner for exposed files, source maps, secrets, APIs, endpoints, and discovered subdomains.",
   "permissions": ["storage", "tabs"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": {

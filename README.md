@@ -2,11 +2,11 @@
 
 # Exposure Check
 
-**A low-impact Chrome extension for finding exposed sensitive files, directory listings, source maps, hardcoded secrets, and hidden endpoints on the site currently open in the browser.**
+**A low-impact Chrome extension for finding exposed files, source maps, hardcoded secrets, APIs, hidden endpoints, and related subdomains discovered from the active site.**
 
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Extension-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/)
 [![Manifest](https://img.shields.io/badge/Manifest-V3-0f172a)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
-[![Version](https://img.shields.io/badge/version-1.3.0-38bdf8)](./manifest.json)
+[![Version](https://img.shields.io/badge/version-1.4.0-38bdf8)](./manifest.json)
 [![JavaScript](https://img.shields.io/badge/JavaScript-Vanilla-F7DF1E?logo=javascript&logoColor=111827)](./background.js)
 [![Security](https://img.shields.io/badge/mode-Safe--Active%20Audit-22c55e)](#safety-boundaries)
 
@@ -23,7 +23,7 @@ Simple deployment mistakes can expose `.env` files, Git metadata, database backu
 - **Automatic scanning** after a page finishes loading.
 - **False-positive awareness** through content signatures and a soft-404 baseline.
 - **Privacy first**: matched secret values and raw response bodies are never stored or displayed.
-- **Same-origin only** for JavaScript bundle inspection.
+- **Scope aware**: the active origin by default, with an optional discovered-subdomain mode.
 - **Resource limits** for response size, timeout, and concurrency.
 - **No backend, analytics, telemetry, or third-party data transfer.**
 
@@ -68,7 +68,7 @@ Sites that return a generic `200 OK` page for missing URLs are ignored when the 
 
 ### JavaScript secret scanning
 
-Exposure Check inventories up to **15 same-origin JavaScript bundles** already loaded by the page and reads at most the first **512 KB** of each bundle.
+Exposure Check inventories up to **15 JavaScript bundles** already loaded by the page and reads at most the first **512 KB** of each bundle. By default only same-origin bundles are checked; enabling subdomain mode also allows bundles from discovered hosts inside the calculated scope root.
 
 Signatures include:
 
@@ -103,7 +103,31 @@ Recognized endpoint literals include:
 /private/*   /debug/*     /auth/*
 ```
 
-Up to 12 endpoints are stored per bundle. Query strings and fragments are removed, while long token-like path segments are replaced with `<redacted>`.
+Up to 250 endpoint literals can be collected per bundle. Query strings and fragments are removed, while long token-like path segments are replaced with `<redacted>`.
+
+### Discovered subdomain scanning
+
+Subdomain scanning is disabled by default and can be enabled from the popup. It does not brute-force DNS names. Candidate hosts must first appear in a script, link, form, iframe, stylesheet, fetch/XHR, beacon, or another browser resource loaded by the active page.
+
+- The scope root is calculated automatically, including common multi-level suffixes such as `example.co.id`.
+- Multi-tenant suffixes such as `github.io`, `pages.dev`, and `vercel.app` are isolated by tenant.
+- Only exact scope hosts or their subdomains are accepted.
+- The active origin plus at most five discovered related origins are scanned.
+- Every scanned origin receives its own soft-404 baseline and sensitive-path checks.
+- The option is explicit because enabling it can add up to five groups of path requests.
+
+### Persistent API and endpoint catalog
+
+APIs and endpoints discovered from JavaScript literals and runtime `fetch`, XHR, or beacon resources are merged into a local catalog for the calculated scope root.
+
+Each catalog entry stores only sanitized metadata:
+
+- origin, host, and path without query strings or fragments;
+- discovery source (`javascript` or `runtime`);
+- sanitized source bundle paths;
+- first seen, last seen, and seen count.
+
+The catalog keeps up to 2,000 unique endpoints per scope. The popup shows the latest 100 and can download the complete catalog as JSON or clear it. Endpoint data stays in `chrome.storage.local` and is never sent to a backend.
 
 ### Verified details and confidence
 
@@ -143,9 +167,14 @@ flowchart LR
     A --> C["Sensitive path checks"]
     A --> D["Directory listing signature"]
     A --> E["JavaScript inventory"]
+    A --> K["Discovered related subdomains"]
+    A --> L["Runtime API inventory"]
     E --> F["Secret signatures"]
     E --> G["Hidden endpoints"]
     E --> H["Source maps"]
+    K --> C
+    G --> M["Persistent endpoint catalog"]
+    L --> M
     B --> I["Validation and classification"]
     C --> I
     D --> I
@@ -153,6 +182,7 @@ flowchart LR
     G --> I
     H --> I
     I --> J["Popup, badge, history, and sanitized export"]
+    M --> J
 ```
 
 ## Installation
@@ -175,8 +205,10 @@ Chrome does not inject an updated content script into tabs that are already open
 2. Wait for the page to finish loading; automatic scanning is enabled by default.
 3. Open the extension popup to review findings.
 4. Use **Scan now** to bypass the cache and run a fresh scan.
-5. Expand a finding to review its link, location, impact, evidence, and confidence.
-6. Export a sanitized JSON or Markdown report when needed.
+5. Enable **Scan discovered subdomains** when the discovered related hosts are included in your authorized scope.
+6. Expand a finding to review its link, location, impact, evidence, and confidence.
+7. Review or download the persistent API and endpoint catalog.
+8. Export a sanitized JSON or Markdown report when needed.
 
 ### Badge states
 
@@ -195,19 +227,21 @@ Chrome does not inject an updated content script into tabs that are already open
 | Permission | Purpose |
 | --- | --- |
 | `tabs` | Identifies the active tab and starts a scan after navigation completes |
-| `storage` | Stores automatic-scan settings, sanitized cache metadata, allowlists, and history |
-| `http://*/*`, `https://*/*` | Checks same-origin paths and assets on the active site |
+| `storage` | Stores settings, sanitized cache metadata, endpoint catalogs, allowlists, and history |
+| `http://*/*`, `https://*/*` | Checks the active origin and explicitly enabled discovered subdomains |
 
 ## Safety boundaries
 
 Exposure Check is intentionally limited to safe-active checks and passive JavaScript asset inspection:
 
-- scans only the active tab’s origin;
+- scans the active origin by default and only discovered in-scope subdomains when the user enables that option;
 - sends no cookies or credentials (`credentials: omit`);
-- does not inspect cross-origin JavaScript bundles;
+- does not inspect JavaScript outside the calculated scope root;
 - reads at most 8 KB from sensitive paths and 512 KB from JavaScript bundles;
 - uses a six-second timeout per request;
 - runs at most four path requests and three JavaScript requests concurrently;
+- scans at most five discovered subdomains in addition to the active origin;
+- stores at most 2,000 sanitized endpoint records per scope;
 - does not crawl, brute-force, spray credentials, bypass authentication, or exploit findings;
 - never stores response bodies or matched secret values.
 

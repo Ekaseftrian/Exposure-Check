@@ -1,6 +1,8 @@
 const elements = {
   origin: document.querySelector("#origin"),
   autoScan: document.querySelector("#autoScan"),
+  scanSubdomains: document.querySelector("#scanSubdomains"),
+  scopeRoot: document.querySelector("#scopeRoot"),
   summary: document.querySelector("#summary"),
   summaryTitle: document.querySelector("#summaryTitle"),
   summaryText: document.querySelector("#summaryText"),
@@ -14,11 +16,18 @@ const elements = {
   historyList: document.querySelector("#historyList"),
   checkedCount: document.querySelector("#checkedCount"),
   resultList: document.querySelector("#resultList"),
+  endpointCount: document.querySelector("#endpointCount"),
+  endpointScope: document.querySelector("#endpointScope"),
+  endpointList: document.querySelector("#endpointList"),
+  downloadEndpoints: document.querySelector("#downloadEndpoints"),
+  clearEndpoints: document.querySelector("#clearEndpoints"),
   toast: document.querySelector("#toast")
 };
 
 let currentTab;
 let currentResult;
+let currentScopeRoot = "";
+let currentEndpoints = [];
 let toastTimer;
 
 init();
@@ -41,6 +50,11 @@ async function init() {
     return;
   }
   elements.autoScan.checked = response.autoScan;
+  elements.scanSubdomains.checked = response.scanSubdomains;
+  currentScopeRoot = response.scopeRoot || new URL(currentTab.url).hostname;
+  elements.scopeRoot.textContent = currentScopeRoot;
+  elements.endpointScope.textContent = `Stored locally for ${currentScopeRoot}; query strings and token-like paths are redacted.`;
+  renderEndpointCatalog(response.endpoints || []);
   response.result ? renderResult(response.result) : setSummary("idle", "Not scanned yet", "Use the button below to scan this domain.");
 }
 
@@ -49,7 +63,10 @@ elements.scanButton.addEventListener("click", async () => {
   setLoading(true);
   const response = await chrome.runtime.sendMessage({ type: "scan", tabId: currentTab.id, url: currentTab.url });
   setLoading(false);
-  if (response?.ok) renderResult(response.result);
+  if (response?.ok) {
+    renderResult(response.result);
+    renderEndpointCatalog(response.result.endpointCatalog || currentEndpoints);
+  }
   else setSummary("risk", "Scan failed", response?.error || "Check the connection and try again.");
 });
 
@@ -57,15 +74,24 @@ elements.autoScan.addEventListener("change", async () => {
   await chrome.runtime.sendMessage({ type: "set-auto-scan", value: elements.autoScan.checked });
 });
 
+elements.scanSubdomains.addEventListener("change", async () => {
+  await chrome.runtime.sendMessage({ type: "set-scan-subdomains", value: elements.scanSubdomains.checked });
+  showToast(elements.scanSubdomains.checked
+    ? "Discovered related subdomains will be included in the next scan."
+    : "Subdomain scanning is disabled; the active origin will still be scanned.");
+});
+
 elements.exportJson.addEventListener("click", () => exportReport("json"));
 elements.exportMarkdown.addEventListener("click", () => exportReport("markdown"));
 elements.resetIgnored.addEventListener("click", resetIgnoredFindings);
+elements.downloadEndpoints.addEventListener("click", downloadEndpointCatalog);
+elements.clearEndpoints.addEventListener("click", clearEndpointCatalog);
 
 function setLoading(loading) {
   elements.scanButton.disabled = loading;
   elements.scanButton.classList.toggle("loading", loading);
   elements.scanButton.querySelector("span").textContent = loading ? "Scanning paths and JavaScript..." : "Scan now";
-  if (loading) setSummary("loading", "Scan in progress", "Creating a soft-404 baseline, then checking paths and same-origin bundles.");
+  if (loading) setSummary("loading", "Scan in progress", "Checking the active origin, discovered subdomains, JavaScript, and APIs within scope.");
 }
 
 function renderResult(result) {
@@ -79,9 +105,9 @@ function renderResult(result) {
   const time = formatDate(result.scannedAt, { hour: "2-digit", minute: "2-digit" });
   const ignoredText = result.ignoredCount ? ` ${result.ignoredCount} false positive${result.ignoredCount === 1 ? " is" : "s are"} hidden.` : "";
   if (risks.length) {
-    setSummary("risk", `${risks.length} potential exposure${risks.length === 1 ? "" : "s"}`, `Verified by content signatures. Scanned at ${time}.${ignoredText}`);
+    setSummary("risk", `${risks.length} potential exposure${risks.length === 1 ? "" : "s"}`, `Verified across ${1 + (result.subdomainsScanned || 0)} origin${result.subdomainsScanned ? "s" : ""}. Scanned at ${time}.${ignoredText}`);
   } else {
-    setSummary("safe", "No verified exposure found", `${result.checked} requests checked at ${time}.${ignoredText} This does not guarantee that the site is vulnerability-free.`);
+    setSummary("safe", "No verified exposure found", `${result.checked} requests across ${1 + (result.subdomainsScanned || 0)} origin${result.subdomainsScanned ? "s" : ""} at ${time}.${ignoredText} This does not guarantee that the site is vulnerability-free.`);
   }
   elements.checkedCount.textContent = `${result.pathChecks || 0} paths • ${result.scriptsScanned || 0} JS`;
 
@@ -91,6 +117,45 @@ function renderResult(result) {
     return;
   }
   elements.resultList.replaceChildren(...result.findings.map(createFinding));
+}
+
+function renderEndpointCatalog(endpoints) {
+  currentEndpoints = Array.isArray(endpoints) ? endpoints : [];
+  elements.endpointCount.textContent = `${currentEndpoints.length} saved`;
+  elements.downloadEndpoints.disabled = !currentEndpoints.length;
+  elements.clearEndpoints.disabled = !currentEndpoints.length;
+  if (!currentEndpoints.length) {
+    elements.endpointList.innerHTML = '<div class="empty">No API or endpoint has been saved for this scope.</div>';
+    return;
+  }
+
+  const visible = currentEndpoints.slice(0, 100).map((endpoint) => {
+    const item = document.createElement("article");
+    item.className = "endpoint-item";
+    const path = document.createElement("span");
+    path.className = "endpoint-path";
+    path.textContent = `${endpoint.host}${endpoint.path}`;
+    const meta = document.createElement("span");
+    meta.className = "endpoint-meta";
+    for (const source of endpoint.sources || []) {
+      const sourceBadge = document.createElement("span");
+      sourceBadge.className = "endpoint-source";
+      sourceBadge.textContent = source;
+      meta.append(sourceBadge);
+    }
+    const seen = document.createElement("span");
+    seen.textContent = `seen ${endpoint.seenCount || 1}x`;
+    meta.append(seen);
+    item.append(path, meta);
+    return item;
+  });
+  if (currentEndpoints.length > visible.length) {
+    const note = document.createElement("div");
+    note.className = "empty";
+    note.textContent = `Showing the latest ${visible.length} of ${currentEndpoints.length}. Download JSON for the complete catalog.`;
+    visible.push(note);
+  }
+  elements.endpointList.replaceChildren(...visible);
 }
 
 function createFinding(finding, index) {
@@ -255,6 +320,38 @@ function exportReport(format) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   showToast(`The sanitized ${markdown ? "Markdown" : "JSON"} report was downloaded.`);
+}
+
+function downloadEndpointCatalog() {
+  if (!currentEndpoints.length) return;
+  const payload = {
+    report: "Exposure Check Endpoint Catalog",
+    schemaVersion: 1,
+    scopeRoot: currentScopeRoot,
+    exportedAt: new Date().toISOString(),
+    endpointCount: currentEndpoints.length,
+    endpoints: currentEndpoints
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = `exposure-check-endpoints-${currentScopeRoot.replace(/[^a-z0-9.-]+/gi, "-")}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  showToast(`Downloaded ${currentEndpoints.length} sanitized endpoints.`);
+}
+
+async function clearEndpointCatalog() {
+  if (!currentEndpoints.length || !currentScopeRoot) return;
+  if (!confirm(`Clear all ${currentEndpoints.length} saved endpoints for ${currentScopeRoot}?`)) return;
+  const response = await chrome.runtime.sendMessage({ type: "clear-endpoint-catalog", scopeRoot: currentScopeRoot });
+  if (response?.ok) {
+    renderEndpointCatalog([]);
+    showToast("The endpoint catalog was cleared.");
+  } else {
+    showToast(response?.error || "Failed to clear the endpoint catalog.", true);
+  }
 }
 
 function detailRow(labelText, value) {

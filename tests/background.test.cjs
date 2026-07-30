@@ -55,7 +55,16 @@ const source = fs.readFileSync("background.js", "utf8") + `
     cacheKey,
     ignoreFinding,
     clearIgnored,
-    ignoreKey
+    ignoreKey,
+    getScopeRoot,
+    isHostInScope,
+    buildTargetOrigins,
+    extractEndpointRecords,
+    endpointRecordsFromUrls,
+    mergeEndpointCatalog,
+    getEndpointCatalog,
+    clearEndpointCatalog,
+    endpointCatalogKey
   };
 `;
 vm.runInNewContext(source, context, { filename: "background.js" });
@@ -207,4 +216,61 @@ test("directory listings require an index heading, links, and an autoindex marke
     </body></html>`;
   assert.equal(api.isDirectoryListing(apacheListing), true);
   assert.equal(api.isDirectoryListing(ordinaryPage), false);
+});
+
+test("subdomain scope supports common multi-level suffixes without crossing tenant boundaries", () => {
+  assert.equal(api.getScopeRoot("app.example.com"), "example.com");
+  assert.equal(api.getScopeRoot("portal.example.co.id"), "example.co.id");
+  assert.equal(api.getScopeRoot("team.github.io"), "team.github.io");
+  assert.equal(api.isHostInScope("api.example.com", "example.com"), true);
+  assert.equal(api.isHostInScope("attackerexample.com", "example.com"), false);
+
+  const targets = api.buildTargetOrigins(
+    "https://www.example.com",
+    [
+      "https://api.example.com/v1/users",
+      "https://admin.example.com/login",
+      "https://third-party.test/api",
+      "https://api.example.com/v2/status",
+      "http://api.example.com/legacy",
+      "http://www.example.com/other-scheme"
+    ],
+    "example.com",
+    true
+  );
+  assert.deepEqual([...targets], [
+    "https://www.example.com",
+    "https://admin.example.com",
+    "https://api.example.com"
+  ]);
+});
+
+test("endpoint catalog stores sanitized cross-subdomain APIs and merges metadata", async () => {
+  const records = api.extractEndpointRecords(
+    'const a="https://api.example.com/v1/users?token=secret"; const b="/api/abcdefghijklmnopqrstuvwxyz123456"; const c="https://evil.test/api/admin"; const d="api/status";',
+    "https://www.example.com",
+    "example.com",
+    "/app.js"
+  );
+  assert.deepEqual([...records].map((entry) => entry.url), [
+    "https://api.example.com/v1/users",
+    "https://www.example.com/api/<redacted>",
+    "https://www.example.com/api/status"
+  ]);
+
+  let catalog = await api.mergeEndpointCatalog("example.com", records);
+  assert.equal(catalog.length, 3);
+  assert.equal(catalog[0].seenCount, 1);
+  assert.doesNotMatch(JSON.stringify(catalog), /token=secret/);
+
+  catalog = await api.mergeEndpointCatalog("example.com", [
+    { ...records[0], source: "runtime", sourcePath: "" }
+  ]);
+  const merged = catalog.find((entry) => entry.url === records[0].url);
+  assert.equal(merged.seenCount, 2);
+  assert.deepEqual([...merged.sources].sort(), ["javascript", "runtime"]);
+  assert.equal((await api.getEndpointCatalog("example.com")).length, 3);
+
+  await api.clearEndpointCatalog("example.com");
+  assert.equal((await api.getEndpointCatalog("example.com")).length, 0);
 });
