@@ -1,5 +1,7 @@
 const elements = {
   origin: document.querySelector("#origin"),
+  profileButton: document.querySelector("#profileButton"),
+  profileName: document.querySelector("#profileName"),
   autoScan: document.querySelector("#autoScan"),
   scanSubdomains: document.querySelector("#scanSubdomains"),
   scopeRoot: document.querySelector("#scopeRoot"),
@@ -21,7 +23,8 @@ const elements = {
   endpointList: document.querySelector("#endpointList"),
   downloadEndpoints: document.querySelector("#downloadEndpoints"),
   clearEndpoints: document.querySelector("#clearEndpoints"),
-  toast: document.querySelector("#toast")
+  toast: document.querySelector("#toast"),
+  settingsButton: document.querySelector("#settingsButton")
 };
 
 let currentTab;
@@ -51,6 +54,9 @@ async function init() {
   }
   elements.autoScan.checked = response.autoScan;
   elements.scanSubdomains.checked = response.scanSubdomains;
+  elements.profileName.textContent = response.activeProfile?.name || "Default domain scope";
+  elements.scanSubdomains.disabled = Boolean(response.activeProfile);
+  if (response.activeProfile) elements.scanSubdomains.closest(".scan-options").title = "Controlled by the active scope profile. Open Settings to change it.";
   currentScopeRoot = response.scopeRoot || new URL(currentTab.url).hostname;
   elements.scopeRoot.textContent = currentScopeRoot;
   elements.endpointScope.textContent = `Stored locally for ${currentScopeRoot}; query strings and token-like paths are redacted.`;
@@ -66,6 +72,7 @@ elements.scanButton.addEventListener("click", async () => {
   if (response?.ok) {
     renderResult(response.result);
     renderEndpointCatalog(response.result.endpointCatalog || currentEndpoints);
+    if (response.result.storageWarning) showToast(response.result.storageWarning, true);
   }
   else setSummary("risk", "Scan failed", response?.error || "Check the connection and try again.");
 });
@@ -86,6 +93,8 @@ elements.exportMarkdown.addEventListener("click", () => exportReport("markdown")
 elements.resetIgnored.addEventListener("click", resetIgnoredFindings);
 elements.downloadEndpoints.addEventListener("click", downloadEndpointCatalog);
 elements.clearEndpoints.addEventListener("click", clearEndpointCatalog);
+elements.profileButton.addEventListener("click", () => chrome.runtime.openOptionsPage());
+elements.settingsButton.addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 function setLoading(loading) {
   elements.scanButton.disabled = loading;
@@ -137,6 +146,18 @@ function renderEndpointCatalog(endpoints) {
     path.textContent = `${endpoint.host}${endpoint.path}`;
     const meta = document.createElement("span");
     meta.className = "endpoint-meta";
+    for (const method of endpoint.methods || []) {
+      const methodBadge = document.createElement("span");
+      methodBadge.className = "endpoint-method";
+      methodBadge.textContent = method;
+      meta.append(methodBadge);
+    }
+    for (const status of (endpoint.statusCodes || []).slice(0, 3)) {
+      const statusBadge = document.createElement("span");
+      statusBadge.className = "endpoint-status";
+      statusBadge.textContent = String(status);
+      meta.append(statusBadge);
+    }
     for (const source of endpoint.sources || []) {
       const sourceBadge = document.createElement("span");
       sourceBadge.className = "endpoint-source";

@@ -24,6 +24,11 @@
         </label>
       </header>
 
+      <button id="profileButton" class="profile-banner" type="button" title="Open scope profiles and custom checks">
+        <span><small>Active scope</small><strong id="profileName">Default domain scope</strong></span>
+        <span aria-hidden="true">Settings →</span>
+      </button>
+
       <section id="summary" class="summary" aria-live="polite">
         <div id="summaryIcon" class="summary-icon" aria-hidden="true"></div>
         <div>
@@ -93,7 +98,8 @@
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
       <footer>
-        Use only on assets you own or are authorized to test. Sensitive file contents are never stored or displayed.
+        <button id="settingsButton" type="button">Scope profiles, check packs &amp; User-Agent</button>
+        <p>Use only on assets you own or are authorized to test. Sensitive file contents are never stored or displayed.</p>
       </footer>
     </main>
     <script src="report-utils.js"></script>

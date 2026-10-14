@@ -352,6 +352,17 @@ h2 { font-size: 14px; }
   background: #263653;
   color: #bfdbfe;
 }
+.endpoint-method { padding: 2px 5px; border-radius: 5px; background: #123a2b; color: #86efac; font-weight: 800; }
+.endpoint-status { padding: 2px 5px; border-radius: 5px; background: #3f3211; color: #fde68a; }
+
+.profile-banner {
+  width: 100%; margin: 0 0 12px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border: 1px solid #28405f; border-radius: 10px; background: #101d2f; color: #bfdbfe; text-align: left; cursor: pointer;
+}
+.profile-banner:hover { border-color: #4c6b92; }
+.profile-banner span:first-child { display: grid; gap: 2px; }
+.profile-banner small { color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.profile-banner strong { color: #e0f2fe; font-size: 12px; }
 
 .toast {
   position: sticky;
@@ -377,6 +388,8 @@ footer {
   font-size: 11px;
   line-height: 1.5;
 }
+footer button { width: 100%; margin-bottom: 9px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: #bfdbfe; cursor: pointer; }
+footer p { margin: 0; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {

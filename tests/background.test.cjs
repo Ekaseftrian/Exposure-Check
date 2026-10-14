@@ -5,10 +5,13 @@ const vm = require("node:vm");
 const report = require("../report-utils.js");
 
 const storageData = {};
+let dynamicRules = [];
+let storageSetFailure = null;
 const event = { addListener() {} };
 const context = {
   console,
   URL,
+  TextEncoder,
   TextDecoder,
   Uint8Array,
   AbortController,
@@ -16,16 +19,33 @@ const context = {
   clearTimeout,
   crypto: require("node:crypto").webcrypto,
   chrome: {
-    runtime: { onInstalled: event, onMessage: event },
-    tabs: { onUpdated: event, onActivated: event },
+    runtime: { onInstalled: event, onStartup: event, onMessage: event },
+    tabs: {
+      onUpdated: event,
+      onActivated: event,
+      async get(tabId) { return { id: tabId, url: "https://app.example.com/dashboard" }; }
+    },
     storage: {
       local: {
+        QUOTA_BYTES: 10 * 1024 * 1024,
         async get(keys) {
+          if (keys === null || keys === undefined) return { ...storageData };
           const list = Array.isArray(keys) ? keys : [keys];
           return Object.fromEntries(list.filter((key) => key in storageData).map((key) => [key, storageData[key]]));
         },
         async set(values) {
+          if (storageSetFailure) {
+            const error = storageSetFailure;
+            storageSetFailure = null;
+            throw error;
+          }
           Object.assign(storageData, values);
+        },
+        async remove(keys) {
+          for (const key of (Array.isArray(keys) ? keys : [keys])) delete storageData[key];
+        },
+        async getBytesInUse() {
+          return Object.entries(storageData).reduce((total, [key, value]) => total + Buffer.byteLength(key + JSON.stringify(value)), 0);
         }
       }
     },
@@ -33,6 +53,12 @@ const context = {
       async setBadgeText() {},
       async setBadgeBackgroundColor() {},
       async setTitle() {}
+    },
+    declarativeNetRequest: {
+      async getDynamicRules() { return dynamicRules; },
+      async updateDynamicRules({ removeRuleIds, addRules }) {
+        dynamicRules = dynamicRules.filter((rule) => !removeRuleIds.includes(rule.id)).concat(addRules);
+      }
     }
   }
 };
@@ -64,7 +90,24 @@ const source = fs.readFileSync("background.js", "utf8") + `
     mergeEndpointCatalog,
     getEndpointCatalog,
     clearEndpointCatalog,
-    endpointCatalogKey
+    endpointCatalogKey,
+    normalizeEndpointPath,
+    parseOpenApiDocument,
+    validateScopeProfile,
+    findProfileForHost,
+    isUrlAllowedByProfile,
+    validateCustomPack,
+    compileCustomChecks,
+    userAgentForProfile,
+    syncUserAgentRules,
+    isLikelyApiEntry,
+    ingestDevtoolsEndpoints,
+    storageValueBytes,
+    fitCatalogToByteLimit,
+    compactCachedResult,
+    cleanupStorage,
+    getStorageStats,
+    setWithQuotaRecovery
   };
 `;
 vm.runInNewContext(source, context, { filename: "background.js" });
@@ -96,7 +139,7 @@ test("endpoints and report URLs redact tokens, query values, and credentials", (
     'const a="/api/users?token=secret"; const b="https://example.com/internal/health#debug"; const c="https://third.test/api"; const d="/api/abcdefghijklmnopqrstuvwxyz123456";',
     "https://example.com"
   );
-  assert.deepEqual([...endpoints], ["/api/users", "/internal/health", "/api/<redacted>"]);
+  assert.deepEqual([...endpoints], ["/api/users", "/internal/health", "/api/{token}"]);
 
   const safe = report.buildSafeReport({
     origin: "https://user:password@example.com/?token=secret",
@@ -254,7 +297,7 @@ test("endpoint catalog stores sanitized cross-subdomain APIs and merges metadata
   );
   assert.deepEqual([...records].map((entry) => entry.url), [
     "https://api.example.com/v1/users",
-    "https://www.example.com/api/<redacted>",
+    "https://www.example.com/api/{token}",
     "https://www.example.com/api/status"
   ]);
 
@@ -273,4 +316,105 @@ test("endpoint catalog stores sanitized cross-subdomain APIs and merges metadata
 
   await api.clearEndpointCatalog("example.com");
   assert.equal((await api.getEndpointCatalog("example.com")).length, 0);
+});
+
+test("endpoint normalization groups volatile identifiers without losing route shape", () => {
+  assert.equal(api.normalizeEndpointPath("/api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000"), "/api/users/{id}/orders/{uuid}");
+  assert.equal(api.normalizeEndpointPath("/v1/a507f1f77bcf86cd799439011/events/2026-08-07"), "/v1/{hash}/events/{date}");
+  assert.equal(api.normalizeEndpointPath("/reset/abcdefghijklmnopqrstuvwxyz123456"), "/reset/{token}");
+});
+
+test("scope profiles enforce authorized roots, includes, excludes, and manual origins", () => {
+  const profile = api.validateScopeProfile({
+    id: "profile-example", name: "Example program", roots: ["example.com"],
+    includeHosts: ["*.example.com"], excludeHosts: ["billing.example.com"],
+    manualOrigins: ["https://api.example.com"], userAgentMode: "bugbounty"
+  });
+  assert.equal(api.findProfileForHost("app.example.com", [profile]).name, "Example program");
+  assert.equal(api.isUrlAllowedByProfile(new URL("https://api.example.com/v1"), "example.com", profile), true);
+  assert.equal(api.isUrlAllowedByProfile(new URL("https://billing.example.com/v1"), "example.com", profile), false);
+  assert.throws(() => api.validateScopeProfile({ roots: ["example.com"], manualOrigins: ["https://outside.test"] }), /outside profile roots/);
+});
+
+test("OpenAPI JSON and YAML documents produce normalized operation endpoints", () => {
+  const json = api.parseOpenApiDocument(JSON.stringify({
+    openapi: "3.0.3", servers: [{ url: "/service" }], paths: {
+      "/users/{id}": { get: {}, patch: {} }, "/health": { get: {} }
+    }
+  }), "https://api.example.com", "example.com", null, "/openapi.json");
+  assert.deepEqual([...json.endpoints].map((item) => [item.path, item.method]), [
+    ["/service/users/{param}", "GET"], ["/service/users/{param}", "PATCH"], ["/service/health", "GET"]
+  ]);
+  const yaml = api.parseOpenApiDocument("openapi: 3.0.0\npaths:\n  /v1/widgets/{id}:\n    get:\n      summary: Widget", "https://api.example.com", "example.com", null, "/openapi.yaml");
+  assert.equal(yaml.endpoints[0].path, "/v1/widgets/{param}");
+  assert.equal(yaml.endpoints[0].method, "GET");
+});
+
+test("custom check packs are data-only, validated, and executable as predicates", () => {
+  const pack = api.validateCustomPack({ id: "pack-safe", name: "Safe pack", checks: [
+    { id: "health", path: "/health", matchType: "jsonKeys", pattern: ["status"], severity: "info" },
+    { id: "forbidden", path: "/admin", matchType: "status", pattern: [401, 403] }
+  ] });
+  const checks = api.compileCustomChecks([pack]);
+  assert.equal(checks[0].test({ text: '{"status":"ok"}', response: { status: 200 } }), true);
+  assert.equal(checks[1].test({ text: "", response: { status: 403 } }), true);
+  assert.throws(() => api.validateCustomPack({ checks: [{ path: "/x", matchType: "regex", pattern: "(a+)+$" }] }), /high-risk/);
+});
+
+test("User-Agent rules are restricted to enabled profile domains and exclusions", async () => {
+  dynamicRules = [];
+  const profile = api.validateScopeProfile({ roots: ["example.com"], excludeHosts: ["billing.example.com"], userAgentMode: "bugbounty" });
+  await api.syncUserAgentRules([profile]);
+  assert.equal(dynamicRules.length, 1);
+  assert.deepEqual([...dynamicRules[0].condition.requestDomains], ["example.com"]);
+  assert.deepEqual([...dynamicRules[0].condition.excludedRequestDomains], ["billing.example.com"]);
+  assert.match(dynamicRules[0].action.requestHeaders[0].value, /SecurityResearch/);
+});
+
+test("DevTools metadata ingestion stores only sanitized in-scope API records", async () => {
+  storageData.scopeProfiles = [api.validateScopeProfile({ id: "profile-app", roots: ["example.com"], includeHosts: ["*.example.com"] })];
+  const result = await api.ingestDevtoolsEndpoints(8, [
+    { url: "https://api.example.com/v1/users/123?token=secret#debug", method: "POST", status: 201, mimeType: "application/json", resourceType: "fetch" },
+    { url: "https://outside.test/api/users", method: "GET", status: 200, mimeType: "application/json", resourceType: "xhr" }
+  ]);
+  assert.equal(result.imported, 1);
+  const record = result.endpoints.find((item) => item.path === "/v1/users/{id}");
+  assert.ok(record);
+  assert.deepEqual([...record.methods], ["POST"]);
+  assert.deepEqual([...record.statusCodes], [201]);
+  assert.doesNotMatch(JSON.stringify(record), /secret|debug/);
+});
+
+test("cached scan results omit duplicated history", () => {
+  const compact = api.compactCachedResult({ origin: "https://example.com", history: [{ scannedAt: 1 }], endpointCatalog: [{ url: "x" }], findings: [] });
+  assert.equal(compact.history, undefined);
+  assert.equal(compact.endpointCatalog, undefined);
+  assert.deepEqual([...compact.findings], []);
+});
+
+test("endpoint catalogs are bounded by serialized bytes", () => {
+  const records = Array.from({ length: 50 }, (_, index) => ({ url: `https://example.com/api/${index}`, path: `/api/${index}`, detail: "x".repeat(100) }));
+  const bounded = api.fitCatalogToByteLimit("endpoints:example.com", records, 1200);
+  assert.ok(bounded.length > 0);
+  assert.ok(bounded.length < records.length);
+  assert.ok(api.storageValueBytes("endpoints:example.com", bounded) <= 1300);
+});
+
+test("quota writes trigger cleanup and retry instead of failing the scan", async () => {
+  storageData["scan:https://old.test"] = { scannedAt: Date.now() - (40 * 24 * 60 * 60 * 1000), findings: [] };
+  storageSetFailure = new Error("Resource::kQuotaBytes quota exceeded");
+  const stored = await api.setWithQuotaRecovery({ "scan:https://new.test": { scannedAt: Date.now(), findings: [] } }, ["scan:https://new.test"]);
+  assert.equal(stored, true);
+  assert.equal(storageData["scan:https://old.test"], undefined);
+  assert.ok(storageData["scan:https://new.test"]);
+});
+
+test("storage stats report endpoint and origin totals", async () => {
+  storageData["endpoints:stats.test"] = [{ url: "https://stats.test/api", lastSeen: Date.now() }];
+  storageData["scan:https://stats.test"] = { scannedAt: Date.now(), findings: [] };
+  const stats = await api.getStorageStats();
+  assert.ok(stats.bytes > 0);
+  assert.ok(stats.endpointCount >= 1);
+  assert.ok(stats.endpointScopes >= 1);
+  assert.ok(stats.cacheOrigins >= 1);
 });

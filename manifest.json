@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Exposure Check",
-  "version": "1.4.0",
-  "description": "A low-impact scanner for exposed files, source maps, secrets, APIs, endpoints, and discovered subdomains.",
-  "permissions": ["storage", "tabs"],
+  "version": "2.0.1",
+  "description": "Scope-aware recon for exposed files, source maps, secrets, OpenAPI, endpoints, and network metadata.",
+  "permissions": ["storage", "unlimitedStorage", "tabs", "declarativeNetRequestWithHostAccess"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js"
   },
+  "devtools_page": "devtools.html",
+  "options_page": "options.html",
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],

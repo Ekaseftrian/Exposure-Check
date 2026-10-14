@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Exposure Check Network</title>
+    <link rel="stylesheet" href="devtools-panel.css">
+  </head>
+  <body>
+    <header class="toolbar">
+      <div class="brand">
+        <img src="icons/shield.svg" alt="">
+        <div><strong>Exposure Check</strong><span id="scopeLabel">Loading scope...</span></div>
+      </div>
+      <div class="actions">
+        <label class="search"><span>Filter</span><input id="filter" type="search" placeholder="URL, method, status" autocomplete="off"></label>
+        <label class="check"><input id="apiOnly" type="checkbox" checked> API-like only</label>
+        <button id="exportButton" type="button">Export JSON</button>
+        <button id="clearButton" class="danger" type="button">Clear view</button>
+      </div>
+    </header>
+    <section class="notice">
+      <span id="captureStatus">Capturing Network metadata</span>
+      <span>Open DevTools before reloading to capture the complete request list.</span>
+    </section>
+    <main>
+      <table>
+        <thead><tr><th>Method</th><th>Status</th><th>Type</th><th>Endpoint</th><th>Duration</th></tr></thead>
+        <tbody id="requestRows"></tbody>
+      </table>
+      <div id="emptyState" class="empty">Reload the inspected page to capture API and endpoint traffic.</div>
+    </main>
+    <footer><span id="rowCount">0 requests</span><span>Metadata only. Query values, credentials, fragments, headers, and bodies are not retained.</span></footer>
+    <script src="devtools-panel.js"></script>
+  </body>
+</html>

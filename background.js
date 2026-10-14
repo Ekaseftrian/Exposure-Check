@@ -172,6 +172,32 @@ const MAX_ENDPOINTS_PER_SCRIPT = 250;
 const MAX_ENDPOINT_CATALOG = 2000;
 const MAX_SUBDOMAINS = 5;
 const HISTORY_LIMIT = 10;
+const STORAGE_SOFT_LIMIT = 8 * 1024 * 1024;
+const ENDPOINT_CATALOG_BYTE_LIMIT = 1536 * 1024;
+const MAX_STORED_ORIGINS = 40;
+const MAX_STORED_SCOPES = 25;
+const STORAGE_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+const MAX_CUSTOM_PACKS = 20;
+const MAX_CUSTOM_CHECKS = 100;
+const USER_AGENT_RULE_START = 900000;
+const USER_AGENT_RULE_END = 900999;
+
+const OPENAPI_PATHS = [
+  "/openapi.json",
+  "/swagger.json",
+  "/v3/api-docs",
+  "/api-docs",
+  "/openapi.yaml",
+  "/openapi.yml",
+  "/swagger/v1/swagger.json",
+  "/docs/openapi.json"
+];
+
+const USER_AGENT_PRESETS = {
+  default: "",
+  bugbounty: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 ExposureCheck/2.0 SecurityResearch",
+  mobile: "Mozilla/5.0 (Linux; Android 14; SecurityResearch) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 ExposureCheck/2.0"
+};
 
 const MULTI_LEVEL_SUFFIXES = new Set([
   "co.id", "or.id", "ac.id", "go.id", "web.id", "sch.id",
@@ -197,6 +223,13 @@ chrome.runtime.onInstalled.addListener(async () => {
   const { autoScan, scanSubdomains } = await chrome.storage.local.get(["autoScan", "scanSubdomains"]);
   if (typeof autoScan !== "boolean") await chrome.storage.local.set({ autoScan: true });
   if (typeof scanSubdomains !== "boolean") await chrome.storage.local.set({ scanSubdomains: false });
+  await cleanupStorage();
+  await syncUserAgentRules();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  cleanupStorage().catch(() => {});
+  syncUserAgentRules().catch(() => {});
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
@@ -243,6 +276,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
+  if (message?.type === "get-settings") {
+    getSettings()
+      .then((settings) => sendResponse({ ok: true, ...settings }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "get-storage-stats") {
+    getStorageStats()
+      .then((stats) => sendResponse({ ok: true, ...stats }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "cleanup-storage") {
+    cleanupStorage({ aggressive: true })
+      .then((stats) => sendResponse({ ok: true, ...stats }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "save-profile") {
+    saveScopeProfile(message.profile)
+      .then((profiles) => sendResponse({ ok: true, profiles }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "delete-profile") {
+    deleteScopeProfile(message.profileId)
+      .then((profiles) => sendResponse({ ok: true, profiles }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "save-custom-pack") {
+    saveCustomPack(message.pack)
+      .then((packs) => sendResponse({ ok: true, packs }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "delete-custom-pack") {
+    deleteCustomPack(message.packId)
+      .then((packs) => sendResponse({ ok: true, packs }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "ingest-devtools-endpoints") {
+    ingestDevtoolsEndpoints(message.tabId, message.entries)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message?.type === "get-devtools-state") {
+    getDevtoolsState(message.tabId)
+      .then((state) => sendResponse({ ok: true, ...state }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message?.type === "ignore-finding") {
     ignoreFinding(message.origin, message.fingerprint, message.tabId)
       .then((result) => sendResponse({ ok: true, result }))
@@ -261,11 +348,14 @@ async function getState(url) {
   const { autoScan = true, scanSubdomains = false } = await chrome.storage.local.get(["autoScan", "scanSubdomains"]);
   if (!isWebUrl(url)) return { autoScan, scanSubdomains, result: null, endpoints: [] };
   const parsed = new URL(url);
-  const scopeRoot = getScopeRoot(parsed.hostname);
+  const profiles = await getScopeProfiles();
+  const profile = findProfileForHost(parsed.hostname, profiles);
+  const scopeRoot = profile ? matchingProfileRoot(parsed.hostname, profile) : getScopeRoot(parsed.hostname);
   return {
     autoScan,
-    scanSubdomains,
+    scanSubdomains: profile ? profile.scanSubdomains : scanSubdomains,
     scopeRoot,
+    activeProfile: profile ? publicProfile(profile) : null,
     result: await getStoredResult(parsed.origin),
     endpoints: await getEndpointCatalog(scopeRoot)
   };
@@ -275,7 +365,10 @@ async function scanTab(tabId, url, force) {
   if (!isWebUrl(url)) throw new Error("This page cannot be scanned.");
   const parsedUrl = new URL(url);
   const origin = parsedUrl.origin;
-  const scopeRoot = getScopeRoot(parsedUrl.hostname);
+  const profiles = await getScopeProfiles();
+  const profile = findProfileForHost(parsedUrl.hostname, profiles);
+  const scopeRoot = profile ? matchingProfileRoot(parsedUrl.hostname, profile) : getScopeRoot(parsedUrl.hostname);
+  await cleanupStorage({ preserveKeys: [cacheKey(origin), historyKey(origin), endpointCatalogKey(scopeRoot)] }).catch(() => {});
   const previous = await getStoredResult(origin);
   if (!force) {
     const cached = await getCached(origin);
@@ -288,9 +381,18 @@ async function scanTab(tabId, url, force) {
   await chrome.action.setBadgeText({ tabId, text: "…" }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ tabId, color: "#475569" }).catch(() => {});
 
-  const { scanSubdomains = false } = await chrome.storage.local.get("scanSubdomains");
+  const { scanSubdomains: globalSubdomains = false } = await chrome.storage.local.get("scanSubdomains");
+  const scanSubdomains = profile ? profile.scanSubdomains : globalSubdomains;
+  const requestBudget = profile?.requestBudget || 200;
+  const customCheckCapacity = Math.max(0, requestBudget - CHECKS.length - OPENAPI_PATHS.length - 1);
+  const customChecks = compileCustomChecks(await getCustomPacks()).slice(0, customCheckCapacity);
+  const allChecks = [...CHECKS, ...customChecks];
+  const configuredMaxSubdomains = profile?.maxSubdomains ?? MAX_SUBDOMAINS;
+  const perOriginRequests = allChecks.length + OPENAPI_PATHS.length + 1;
+  const budgetOriginLimit = Math.max(1, Math.floor(requestBudget / Math.max(1, perOriginRequests)));
+  const allowedSubdomains = Math.max(0, Math.min(configuredMaxSubdomains, budgetOriginLimit - 1));
   const pageAssets = await collectPageAssets(tabId);
-  const targetOrigins = buildTargetOrigins(origin, pageAssets.discoveredUrls, scopeRoot, scanSubdomains);
+  const targetOrigins = buildTargetOrigins(origin, pageAssets.discoveredUrls, scopeRoot, scanSubdomains, profile, allowedSubdomains);
   const originScans = await mapWithConcurrency(
     targetOrigins,
     2,
@@ -300,7 +402,7 @@ async function scanTab(tabId, url, force) {
         return { targetOrigin, soft404: null, reachable: false, findings: [] };
       }
       const pathFindings = await mapWithConcurrency(
-        CHECKS,
+        allChecks,
         CONCURRENCY,
         (check) => runCheck(targetOrigin, check, soft404)
       );
@@ -311,11 +413,19 @@ async function scanTab(tabId, url, force) {
   const soft404ByOrigin = new Map(originScans.map((scan) => [scan.targetOrigin, scan.soft404]));
   const scannedOrigins = originScans.filter((scan) => scan.reachable).map((scan) => scan.targetOrigin);
 
-  const scriptUrls = collectScriptUrls(pageAssets, origin, scopeRoot, scanSubdomains);
-  const scriptScan = await scanScripts(scopeRoot, scriptUrls, soft404ByOrigin);
+  const openApiScans = await mapWithConcurrency(
+    scannedOrigins,
+    2,
+    (targetOrigin) => scanOpenApi(targetOrigin, soft404ByOrigin.get(targetOrigin), scopeRoot, profile)
+  );
+  findings.push(...openApiScans.flatMap((scan) => scan.findings));
+  const openApiEndpoints = openApiScans.flatMap((scan) => scan.endpoints);
+
+  const scriptUrls = collectScriptUrls(pageAssets, origin, scopeRoot, scanSubdomains, profile);
+  const scriptScan = await scanScripts(scopeRoot, scriptUrls, soft404ByOrigin, profile);
   findings.push(...scriptScan.findings);
-  const runtimeEndpoints = endpointRecordsFromUrls(pageAssets.runtimeEndpoints, scopeRoot, "runtime");
-  const endpointCatalog = await mergeEndpointCatalog(scopeRoot, [...runtimeEndpoints, ...scriptScan.endpoints]);
+  const runtimeEndpoints = endpointRecordsFromUrls(pageAssets.runtimeEndpoints, scopeRoot, "runtime", profile);
+  const endpointCatalog = await mergeEndpointCatalog(scopeRoot, [...runtimeEndpoints, ...scriptScan.endpoints, ...openApiEndpoints]);
 
   const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4, positive: 5 };
   const allFindings = findings
@@ -331,32 +441,41 @@ async function scanTab(tabId, url, force) {
     origin,
     scopeRoot,
     scannedAt: Date.now(),
-    checked: targetOrigins.length + scannedOrigins.length * CHECKS.length + scriptScan.scriptsScanned + scriptScan.mapsChecked,
-    pathChecks: scannedOrigins.length * CHECKS.length,
+    checked: targetOrigins.length + scannedOrigins.length * (allChecks.length + OPENAPI_PATHS.length) + scriptScan.scriptsScanned + scriptScan.mapsChecked,
+    pathChecks: scannedOrigins.length * allChecks.length,
+    customChecks: customChecks.length,
+    openApiChecks: scannedOrigins.length * OPENAPI_PATHS.length,
+    openApiDocuments: openApiScans.reduce((total, scan) => total + scan.documents, 0),
+    activeProfile: profile ? publicProfile(profile) : null,
+    requestBudget,
     soft404Checked: true,
     subdomainScanEnabled: Boolean(scanSubdomains),
-    subdomainsDiscovered: discoveredOrigins(pageAssets.discoveredUrls, scopeRoot, origin).length,
+    subdomainsDiscovered: discoveredOrigins(pageAssets.discoveredUrls, scopeRoot, origin, profile).length,
     subdomainsScanned: scannedOrigins.filter((targetOrigin) => targetOrigin !== origin).length,
     scannedOrigins,
     scriptsFound: scriptUrls.length,
     scriptsScanned: scriptScan.scriptsScanned,
     sourceMapsChecked: scriptScan.mapsChecked,
     endpointCount: endpointCatalog.length,
-    endpointsDiscoveredThisScan: runtimeEndpoints.length + scriptScan.endpoints.length,
+    endpointsDiscoveredThisScan: runtimeEndpoints.length + scriptScan.endpoints.length + openApiEndpoints.length,
     ignoredCount: allFindings.length - visibleFindings.length,
     comparison: publicComparison(comparison),
     findings: visibleFindings,
     allFindings
   };
   result.history = await appendHistory(origin, result);
-  await chrome.storage.local.set({ [cacheKey(origin)]: result });
+  const cacheStored = await setWithQuotaRecovery(
+    { [cacheKey(origin)]: compactCachedResult(result) },
+    [cacheKey(origin), historyKey(origin), endpointCatalogKey(scopeRoot)]
+  );
+  if (!cacheStored) result.storageWarning = "Scan completed, but the latest cache could not be persisted.";
   await updateBadge(tabId, result);
   return { ...result, endpointCatalog };
 }
 
 async function runCheck(origin, check, soft404) {
   const candidate = await fetchLimited(origin + check.path, MAX_BYTES);
-  if (!candidate || !(candidate.status === 200 || candidate.status === 206)) return null;
+  if (!candidate || (!check.custom && !(candidate.status === 200 || candidate.status === 206))) return null;
   if (new URL(candidate.finalUrl).origin !== origin) return null;
   if (!check.test({ text: candidate.text, bytes: candidate.bytes, response: candidate.response })) return null;
   if (looksLikeSoft404(candidate, soft404)) return null;
@@ -437,14 +556,14 @@ async function collectPageAssets(tabId) {
   };
 }
 
-function collectScriptUrls(pageAssets, origin, scopeRoot, includeSubdomains) {
+function collectScriptUrls(pageAssets, origin, scopeRoot, includeSubdomains, profile = null) {
   const urls = [];
   const seen = new Set();
   for (const rawUrl of pageAssets.urls) {
     try {
       const url = new URL(rawUrl);
       url.hash = "";
-      const allowed = includeSubdomains ? isHostInScope(url.hostname, scopeRoot) : url.origin === origin;
+      const allowed = includeSubdomains ? isUrlAllowedByProfile(url, scopeRoot, profile) : url.origin === origin;
       if (!allowed || !/^https?:$/.test(url.protocol) || seen.has(url.href)) continue;
       seen.add(url.href);
       urls.push(url.href);
@@ -456,13 +575,13 @@ function collectScriptUrls(pageAssets, origin, scopeRoot, includeSubdomains) {
   return urls;
 }
 
-function discoveredOrigins(rawUrls, scopeRoot, currentOrigin) {
+function discoveredOrigins(rawUrls, scopeRoot, currentOrigin, profile = null) {
   const origins = new Map();
   const currentHost = new URL(currentOrigin).hostname;
   for (const rawUrl of rawUrls || []) {
     try {
       const url = new URL(rawUrl);
-      if (!/^https?:$/.test(url.protocol) || !isHostInScope(url.hostname, scopeRoot) || url.hostname === currentHost) continue;
+      if (!/^https?:$/.test(url.protocol) || !isUrlAllowedByProfile(url, scopeRoot, profile) || url.hostname === currentHost) continue;
       const previous = origins.get(url.hostname);
       if (!previous || (previous.startsWith("http://") && url.protocol === "https:")) {
         origins.set(url.hostname, url.origin);
@@ -474,16 +593,25 @@ function discoveredOrigins(rawUrls, scopeRoot, currentOrigin) {
   return [...origins.values()].sort();
 }
 
-function buildTargetOrigins(origin, rawUrls, scopeRoot, includeSubdomains) {
+function buildTargetOrigins(origin, rawUrls, scopeRoot, includeSubdomains, profile = null, maxSubdomains = MAX_SUBDOMAINS) {
   if (!includeSubdomains) return [origin];
-  return [origin, ...discoveredOrigins(rawUrls, scopeRoot, origin).slice(0, MAX_SUBDOMAINS)];
+  const candidates = new Set(discoveredOrigins(rawUrls, scopeRoot, origin, profile));
+  for (const manualOrigin of profile?.manualOrigins || []) {
+    try {
+      const url = new URL(manualOrigin);
+      if (url.origin !== origin && isUrlAllowedByProfile(url, scopeRoot, profile)) candidates.add(url.origin);
+    } catch {
+      // Profiles are validated before storage; ignore stale malformed values.
+    }
+  }
+  return [origin, ...[...candidates].sort().slice(0, maxSubdomains)];
 }
 
-async function scanScripts(scopeRoot, scriptUrls, soft404ByOrigin) {
+async function scanScripts(scopeRoot, scriptUrls, soft404ByOrigin, profile = null) {
   const results = await mapWithConcurrency(
     scriptUrls,
     SCRIPT_CONCURRENCY,
-    (scriptUrl) => scanScript(scopeRoot, scriptUrl, soft404ByOrigin.get(new URL(scriptUrl).origin))
+    (scriptUrl) => scanScript(scopeRoot, scriptUrl, soft404ByOrigin.get(new URL(scriptUrl).origin), profile)
   );
   const completed = results.filter(Boolean);
   const findings = completed.flatMap((result) => result.findings);
@@ -493,7 +621,7 @@ async function scanScripts(scopeRoot, scriptUrls, soft404ByOrigin) {
   return { findings, endpoints, scriptsScanned, mapsChecked };
 }
 
-async function scanScript(scopeRoot, scriptUrl, soft404) {
+async function scanScript(scopeRoot, scriptUrl, soft404, profile = null) {
   const scriptOrigin = new URL(scriptUrl).origin;
   const asset = await fetchLimited(scriptUrl, MAX_SCRIPT_BYTES);
   if (!asset || !(asset.status === 200 || asset.status === 206)) return null;
@@ -526,7 +654,7 @@ async function scanScript(scopeRoot, scriptUrl, soft404) {
     });
   }
 
-  const endpoints = extractEndpointRecords(asset.text, scriptOrigin, scopeRoot, scriptPath);
+  const endpoints = extractEndpointRecords(asset.text, scriptOrigin, scopeRoot, scriptPath, profile);
   if (endpoints.length) {
     findings.push({
       id: "js-hidden-endpoints",
@@ -558,14 +686,14 @@ function hasGenericHardcodedSecret(text) {
   return false;
 }
 
-function extractEndpointRecords(text, origin, scopeRoot, sourcePath = "") {
+function extractEndpointRecords(text, origin, scopeRoot, sourcePath = "", profile = null) {
   const output = new Map();
   const regex = /["'`]((?:https?:\/\/[^\s"'`<>]+)|(?:(?:\/|\.\.?\/)?(?:api|v\d+|graphql|admin|internal|private|debug|auth)(?:\/[^\s"'`<>?#]*)?)(?:[?#][^\s"'`<>]*)?)["'`]/gi;
   let match;
   while ((match = regex.exec(text)) && output.size < MAX_ENDPOINTS_PER_SCRIPT) {
     try {
       const url = new URL(match[1], origin);
-      if (!isHostInScope(url.hostname, scopeRoot)) continue;
+      if (!isUrlAllowedByProfile(url, scopeRoot, profile)) continue;
       const record = endpointRecord(url, "javascript", sourcePath);
       if (record) output.set(record.url, record);
     } catch {
@@ -582,12 +710,12 @@ function extractHiddenEndpoints(text, origin) {
     .map((endpoint) => endpoint.path);
 }
 
-function endpointRecordsFromUrls(rawUrls, scopeRoot, source) {
+function endpointRecordsFromUrls(rawUrls, scopeRoot, source, profile = null) {
   const output = new Map();
   for (const rawUrl of rawUrls || []) {
     try {
       const url = new URL(rawUrl);
-      if (!isHostInScope(url.hostname, scopeRoot)) continue;
+      if (!isUrlAllowedByProfile(url, scopeRoot, profile)) continue;
       const record = endpointRecord(url, source);
       if (record) output.set(record.url, record);
     } catch {
@@ -597,21 +725,130 @@ function endpointRecordsFromUrls(rawUrls, scopeRoot, source) {
   return [...output.values()];
 }
 
-function endpointRecord(url, source, sourcePath = "") {
+function normalizeEndpointPath(rawPath) {
+  const clean = String(rawPath || "/").replace(/[^\x20-\x7E]/g, "").slice(0, 500);
+  const segments = clean.split("/").map((rawSegment) => {
+    let segment = rawSegment;
+    try { segment = decodeURIComponent(rawSegment); } catch { /* Keep malformed segments unchanged. */ }
+    if (!segment) return segment;
+    if (/^<redacted>$/i.test(segment)) return "{token}";
+    if (/^:\w+$/.test(segment)) return "{param}";
+    if (/^\{[\w-]+\}$/.test(segment)) return "{param}";
+    if (/^\d{4}-\d{2}-\d{2}(?:t.*)?$/i.test(segment)) return "{date}";
+    if (/^\d{2,}$/.test(segment)) return "{id}";
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(segment)) return "{uuid}";
+    if (/^[0-9a-f]{24}$/i.test(segment)) return "{objectId}";
+    if (/^[0-9a-f]{16,}$/i.test(segment)) return "{hash}";
+    if (/^eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+){1,2}$/.test(segment)) return "{token}";
+    if (segment.length >= 24 && /^[A-Za-z0-9_-]+$/.test(segment) && new Set(segment.toLowerCase()).size >= 8) return "{token}";
+    return segment;
+  });
+  const normalized = segments.join("/").replace(/\/{2,}/g, "/");
+  return (normalized.startsWith("/") ? normalized : `/${normalized}`).slice(0, 300);
+}
+
+async function scanOpenApi(origin, soft404, scopeRoot, profile = null) {
+  const results = await mapWithConcurrency(OPENAPI_PATHS, 2, async (path) => {
+    const candidate = await fetchLimited(origin + path, 256 * 1024);
+    if (!candidate || !(candidate.status === 200 || candidate.status === 206)) return null;
+    if (new URL(candidate.finalUrl).origin !== origin || looksLikeSoft404(candidate, soft404)) return null;
+    const parsed = parseOpenApiDocument(candidate.text, origin, scopeRoot, profile, path);
+    if (!parsed) return null;
+    return {
+      finding: {
+        id: "openapi-document",
+        path,
+        targetOrigin: origin,
+        title: `Public ${parsed.kind} document`,
+        severity: "medium",
+        checkpoint: "openapi",
+        status: candidate.status,
+        contentType: candidate.contentType,
+        detail: `${parsed.endpoints.length} operations extracted without storing the document body.`
+      },
+      endpoints: parsed.endpoints
+    };
+  });
+  const documents = results.filter(Boolean);
+  return {
+    findings: documents.map((result) => result.finding),
+    endpoints: documents.flatMap((result) => result.endpoints),
+    documents: documents.length
+  };
+}
+
+function parseOpenApiDocument(text, origin, scopeRoot, profile = null, sourcePath = "") {
+  const sample = String(text || "").slice(0, 256 * 1024);
+  try {
+    const document = JSON.parse(sample);
+    if (!document || typeof document !== "object" || (!document.openapi && !document.swagger) || !document.paths || typeof document.paths !== "object") return null;
+    let baseOrigin = origin;
+    const serverUrl = Array.isArray(document.servers) ? document.servers.find((entry) => typeof entry?.url === "string")?.url : null;
+    try {
+      const candidate = serverUrl ? new URL(serverUrl, origin) : null;
+      if (candidate && isUrlAllowedByProfile(candidate, scopeRoot, profile)) baseOrigin = candidate.origin + candidate.pathname.replace(/\/$/, "");
+    } catch {
+      // Fall back to the document origin.
+    }
+    const endpoints = [];
+    const methods = new Set(["get", "post", "put", "patch", "delete", "head", "options", "trace"]);
+    for (const [path, operations] of Object.entries(document.paths).slice(0, 1000)) {
+      if (!path.startsWith("/") || !operations || typeof operations !== "object") continue;
+      for (const method of Object.keys(operations)) {
+        if (!methods.has(method.toLowerCase())) continue;
+        try {
+          const url = new URL(path.replace(/^\//, ""), baseOrigin.endsWith("/") ? baseOrigin : `${baseOrigin}/`);
+          if (!isUrlAllowedByProfile(url, scopeRoot, profile)) continue;
+          const record = endpointRecord(url, "openapi", sourcePath, { method: method.toUpperCase() });
+          if (record) endpoints.push(record);
+        } catch {
+          // Ignore invalid templated URLs.
+        }
+      }
+    }
+    return { kind: document.openapi ? "OpenAPI" : "Swagger", endpoints };
+  } catch {
+    if (!/^\s*(?:openapi|swagger)\s*:\s*["']?[23]/im.test(sample) || !/^\s*paths\s*:/im.test(sample)) return null;
+    const endpoints = [];
+    const lines = sample.split(/\r?\n/);
+    let currentPath = "";
+    for (const line of lines) {
+      const pathMatch = line.match(/^\s{0,4}([/][^:#]+)\s*:\s*$/);
+      if (pathMatch) {
+        currentPath = pathMatch[1].trim();
+        continue;
+      }
+      const methodMatch = currentPath && line.match(/^\s{2,}(get|post|put|patch|delete|head|options|trace)\s*:/i);
+      if (!methodMatch) continue;
+      try {
+        const url = new URL(currentPath, origin);
+        if (!isUrlAllowedByProfile(url, scopeRoot, profile)) continue;
+        const record = endpointRecord(url, "openapi", sourcePath, { method: methodMatch[1].toUpperCase() });
+        if (record) endpoints.push(record);
+      } catch {
+        // Ignore malformed YAML paths.
+      }
+    }
+    return { kind: "OpenAPI YAML", endpoints };
+  }
+}
+
+function endpointRecord(url, source, sourcePath = "", metadata = {}) {
   if (!/^https?:$/.test(url.protocol)) return null;
-  const path = url.pathname
-    .replace(/[^\x20-\x7E]/g, "")
-    .replace(/(^|\/)[A-Za-z0-9_-]{24,}(?=\/|$)/g, "$1<redacted>")
-    .slice(0, 300);
+  const path = normalizeEndpointPath(url.pathname);
   if (!path || path === "/") return null;
   const safeOrigin = `${url.protocol}//${url.host}`;
+  const method = /^[A-Z]+$/.test(String(metadata.method || "").toUpperCase()) ? String(metadata.method).toUpperCase().slice(0, 12) : "UNKNOWN";
   return {
     url: `${safeOrigin}${path}`,
     origin: safeOrigin,
     host: url.hostname.toLowerCase(),
     path,
     source,
-    sourcePath: String(sourcePath || "").slice(0, 220)
+    sourcePath: String(sourcePath || "").slice(0, 220),
+    method,
+    status: Number.isInteger(metadata.status) ? metadata.status : null,
+    mimeType: String(metadata.mimeType || "").split(";")[0].slice(0, 100)
   };
 }
 
@@ -701,6 +938,12 @@ function confidenceFor(finding) {
   if (finding.checkpoint === "source-map") {
     return { level: "high", reason: "The same-origin source map was accessible and its version/sources structure was validated." };
   }
+  if (finding.checkpoint === "openapi") {
+    return { level: "high", reason: "The document matched OpenAPI or Swagger structure and route operations were parsed successfully." };
+  }
+  if (finding.checkpoint === "custom-check") {
+    return { level: "medium", reason: "A user-defined data-only signature matched the bounded response sample." };
+  }
   if (finding.checkpoint === "directory-listing") {
     return { level: "high", reason: "The page contains an index heading, multiple links, and a recognized autoindex server marker." };
   }
@@ -716,6 +959,8 @@ function locationFor(finding) {
   }
   if (finding.checkpoint === "javascript-secret" || finding.checkpoint === "javascript-endpoint") return `Public JavaScript bundle${host}`;
   if (finding.checkpoint === "source-map") return `JavaScript source map${host}`;
+  if (finding.checkpoint === "openapi") return `Public API documentation${host}`;
+  if (finding.checkpoint === "custom-check") return `Custom checkpoint${host}`;
   if (finding.checkpoint === "directory-listing") return `Public directory index${host}`;
   return `Public path${host}`;
 }
@@ -733,6 +978,8 @@ function impactFor(finding) {
     "javascript-secret": "Visitors may copy credentials from the bundle; review restrictions and rotate them when required.",
     "javascript-endpoint": "Internal or undocumented endpoints may expand the attack surface.",
     "source-map": "Source maps may reveal filenames, application structure, and sometimes original source code.",
+    openapi: "Public API documentation can expose routes, methods, schemas, and undocumented attack surface.",
+    "custom-check": "A custom recon signature matched; verify the exposure and intended access policy.",
     "directory-listing": "Visitors can enumerate publicly listed files and directories, which may expose backups, logs, or internal artifacts."
   };
   return impacts[finding.checkpoint] || "Review this exposure and confirm that public access is required.";
@@ -742,6 +989,8 @@ function evidenceFor(finding) {
   if (finding.checkpoint === "javascript-secret") return finding.detail || "A credential signature matched; the value was redacted.";
   if (finding.checkpoint === "javascript-endpoint") return `Sanitized endpoints: ${finding.detail || "not available"}`;
   if (finding.checkpoint === "source-map") return finding.detail || "The source map structure was verified.";
+  if (finding.checkpoint === "openapi") return finding.detail || "An OpenAPI or Swagger document was parsed.";
+  if (finding.checkpoint === "custom-check") return finding.detail || "A custom check pack signature matched.";
   if (finding.checkpoint === "directory-listing") return "An index heading, multiple links, and a recognized autoindex marker were found.";
   return `HTTP ${finding.status || 200}; content-type ${finding.contentType || "unknown"}; ${finding.checkpoint} signature matched.`;
 }
@@ -803,7 +1052,7 @@ async function appendHistory(origin, result) {
     findings: result.findings.map(historyFinding)
   });
   const trimmed = history.slice(-HISTORY_LIMIT);
-  await chrome.storage.local.set({ [key]: trimmed });
+  await setWithQuotaRecovery({ [key]: trimmed }, [key, cacheKey(origin)]);
   return trimmed.slice().reverse();
 }
 
@@ -856,11 +1105,11 @@ async function ignoreFinding(origin, fingerprint, tabId) {
     history
   };
   const historyAscending = history.slice().reverse();
-  await chrome.storage.local.set({
+  await setWithQuotaRecovery({
     [key]: [...rules],
-    [cacheKey(origin)]: updated,
+    [cacheKey(origin)]: compactCachedResult(updated),
     [historyKey(origin)]: historyAscending
-  });
+  }, [key, cacheKey(origin), historyKey(origin)]);
   if (Number.isInteger(tabId)) await updateBadge(tabId, updated);
   return updated;
 }
@@ -882,11 +1131,11 @@ async function clearIgnored(origin, tabId) {
     history[0].findings = findings.map(historyFinding);
   }
   const updated = { ...result, findings, ignoredCount: 0, comparison, history };
-  await chrome.storage.local.set({
+  await setWithQuotaRecovery({
     [ignoreKey(origin)]: [],
-    [cacheKey(origin)]: updated,
+    [cacheKey(origin)]: compactCachedResult(updated),
     [historyKey(origin)]: history.slice().reverse()
-  });
+  }, [ignoreKey(origin), cacheKey(origin), historyKey(origin)]);
   if (Number.isInteger(tabId)) await updateBadge(tabId, updated);
   return updated;
 }
@@ -976,7 +1225,442 @@ async function getCached(origin) {
 
 async function getStoredResult(origin) {
   const stored = await chrome.storage.local.get(cacheKey(origin));
-  return stored[cacheKey(origin)] || null;
+  const result = stored[cacheKey(origin)] || null;
+  if (!result) return null;
+  const historyStored = await chrome.storage.local.get(historyKey(origin));
+  const history = Array.isArray(historyStored[historyKey(origin)]) ? historyStored[historyKey(origin)].slice().reverse() : [];
+  return { ...result, history };
+}
+
+function compactCachedResult(result) {
+  const compact = { ...result };
+  delete compact.history;
+  delete compact.endpointCatalog;
+  return compact;
+}
+
+function storageValueBytes(key, value) {
+  try {
+    return new TextEncoder().encode(String(key) + JSON.stringify(value)).length;
+  } catch {
+    return String(key).length;
+  }
+}
+
+function storageEntryTimestamp(key, value) {
+  if (key.startsWith("scan:")) return Number(value?.scannedAt) || 0;
+  if (key.startsWith("history:")) {
+    const entries = Array.isArray(value) ? value : [];
+    return Number(entries.at(-1)?.scannedAt) || 0;
+  }
+  if (key.startsWith("endpoints:")) {
+    const entries = Array.isArray(value) ? value : [];
+    return Math.max(0, ...entries.map((entry) => Number(entry?.lastSeen) || 0));
+  }
+  if (key.startsWith("ignore:")) return 0;
+  return Date.now();
+}
+
+async function getStorageStats() {
+  const data = await chrome.storage.local.get(null);
+  const bytes = typeof chrome.storage.local.getBytesInUse === "function"
+    ? await chrome.storage.local.getBytesInUse(null)
+    : Object.entries(data).reduce((total, [key, value]) => total + storageValueBytes(key, value), 0);
+  return {
+    bytes,
+    softLimit: STORAGE_SOFT_LIMIT,
+    quota: Number(chrome.storage.local.QUOTA_BYTES) || 10 * 1024 * 1024,
+    cacheOrigins: Object.keys(data).filter((key) => key.startsWith("scan:")).length,
+    historyOrigins: Object.keys(data).filter((key) => key.startsWith("history:")).length,
+    endpointScopes: Object.keys(data).filter((key) => key.startsWith("endpoints:")).length,
+    endpointCount: Object.entries(data).filter(([key]) => key.startsWith("endpoints:")).reduce((total, [, value]) => total + (Array.isArray(value) ? value.length : 0), 0)
+  };
+}
+
+async function cleanupStorage({ aggressive = false, preserveKeys = [] } = {}) {
+  const data = await chrome.storage.local.get(null);
+  const preserve = new Set(preserveKeys);
+  const now = Date.now();
+  const remove = new Set();
+  const groups = [
+    { prefix: "scan:", limit: aggressive ? 15 : MAX_STORED_ORIGINS },
+    { prefix: "history:", limit: aggressive ? 15 : MAX_STORED_ORIGINS },
+    { prefix: "endpoints:", limit: aggressive ? 10 : MAX_STORED_SCOPES }
+  ];
+
+  for (const group of groups) {
+    const entries = Object.entries(data)
+      .filter(([key]) => key.startsWith(group.prefix) && !preserve.has(key))
+      .map(([key, value]) => ({ key, value, timestamp: storageEntryTimestamp(key, value) }))
+      .sort((left, right) => right.timestamp - left.timestamp);
+    for (const entry of entries.slice(group.limit)) remove.add(entry.key);
+    for (const entry of entries) {
+      if (entry.timestamp && now - entry.timestamp > STORAGE_MAX_AGE) remove.add(entry.key);
+    }
+  }
+
+  for (const key of Object.keys(data)) {
+    if (!key.startsWith("ignore:") || preserve.has(key)) continue;
+    const origin = key.slice("ignore:".length);
+    if (!data[cacheKey(origin)] && !data[historyKey(origin)]) remove.add(key);
+  }
+
+  let estimatedBytes = Object.entries(data).reduce((total, [key, value]) => remove.has(key) ? total : total + storageValueBytes(key, value), 0);
+  const targetBytes = aggressive ? Math.floor(STORAGE_SOFT_LIMIT * 0.6) : STORAGE_SOFT_LIMIT;
+  if (estimatedBytes > targetBytes) {
+    const candidates = Object.entries(data)
+      .filter(([key]) => /^(scan:|history:|endpoints:)/.test(key) && !preserve.has(key) && !remove.has(key))
+      .map(([key, value]) => ({ key, value, timestamp: storageEntryTimestamp(key, value), bytes: storageValueBytes(key, value) }))
+      .sort((left, right) => left.timestamp - right.timestamp);
+    for (const candidate of candidates) {
+      if (estimatedBytes <= targetBytes) break;
+      remove.add(candidate.key);
+      estimatedBytes -= candidate.bytes;
+    }
+  }
+
+  if (remove.size) await chrome.storage.local.remove([...remove]);
+  return { ...(await getStorageStats()), removedKeys: remove.size };
+}
+
+function isQuotaError(error) {
+  return /quota|QUOTA_BYTES|kQuotaBytes/i.test(String(error?.message || error || ""));
+}
+
+async function setWithQuotaRecovery(values, preserveKeys = []) {
+  try {
+    await chrome.storage.local.set(values);
+    return true;
+  } catch (error) {
+    if (!isQuotaError(error)) throw error;
+  }
+  await cleanupStorage({ aggressive: true, preserveKeys }).catch(() => {});
+  try {
+    await chrome.storage.local.set(values);
+    return true;
+  } catch (error) {
+    if (!isQuotaError(error)) throw error;
+    return false;
+  }
+}
+
+async function getSettings() {
+  return {
+    profiles: (await getScopeProfiles()).map(publicProfile),
+    packs: await getCustomPacks(),
+    userAgentPresets: USER_AGENT_PRESETS
+  };
+}
+
+async function getScopeProfiles() {
+  const stored = await chrome.storage.local.get("scopeProfiles");
+  return Array.isArray(stored.scopeProfiles) ? stored.scopeProfiles : [];
+}
+
+function publicProfile(profile) {
+  return {
+    id: profile.id,
+    name: profile.name,
+    enabled: profile.enabled,
+    roots: [...profile.roots],
+    includeHosts: [...profile.includeHosts],
+    excludeHosts: [...profile.excludeHosts],
+    manualOrigins: [...profile.manualOrigins],
+    scanSubdomains: profile.scanSubdomains,
+    maxSubdomains: profile.maxSubdomains,
+    requestBudget: profile.requestBudget,
+    userAgentMode: profile.userAgentMode,
+    customUserAgent: profile.customUserAgent,
+    updatedAt: profile.updatedAt
+  };
+}
+
+function normalizeDomainPattern(value) {
+  let input = String(value || "").trim().toLowerCase();
+  if (!input) return "";
+  const wildcard = input.startsWith("*.");
+  if (wildcard) input = input.slice(2);
+  if (/^https?:\/\//.test(input)) {
+    try { input = new URL(input).hostname; } catch { return ""; }
+  }
+  input = input.split("/")[0].replace(/^\.+|\.+$/g, "");
+  if (!input || !/^[a-z0-9.-]+$/.test(input) || input.includes("..")) return "";
+  return wildcard ? `*.${input}` : input;
+}
+
+function normalizeDomainList(value) {
+  const list = Array.isArray(value) ? value : String(value || "").split(/[\s,]+/);
+  return [...new Set(list.map(normalizeDomainPattern).filter(Boolean))].slice(0, 100);
+}
+
+function domainMatchesPattern(hostname, pattern) {
+  const host = String(hostname || "").toLowerCase();
+  const normalized = normalizeDomainPattern(pattern);
+  if (!normalized) return false;
+  if (normalized.startsWith("*.")) {
+    const root = normalized.slice(2);
+    return host.endsWith(`.${root}`) && host !== root;
+  }
+  return host === normalized || host.endsWith(`.${normalized}`);
+}
+
+function validateScopeProfile(input) {
+  if (!input || typeof input !== "object") throw new Error("Profile must be an object.");
+  const roots = normalizeDomainList(input.roots);
+  if (!roots.length) throw new Error("Add at least one authorized root domain.");
+  const includeHosts = normalizeDomainList(input.includeHosts);
+  const excludeHosts = normalizeDomainList(input.excludeHosts);
+  const manualOrigins = [];
+  const rawOrigins = Array.isArray(input.manualOrigins) ? input.manualOrigins : String(input.manualOrigins || "").split(/[\s,]+/);
+  for (const raw of rawOrigins) {
+    if (!raw) continue;
+    try {
+      const url = new URL(raw.includes("://") ? raw : `https://${raw}`);
+      if (!/^https?:$/.test(url.protocol) || !roots.some((root) => domainMatchesPattern(url.hostname, root))) {
+        throw new Error(`Manual origin is outside profile roots: ${raw}`);
+      }
+      manualOrigins.push(url.origin);
+    } catch (error) {
+      throw new Error(error.message.startsWith("Manual origin") ? error.message : `Invalid manual origin: ${raw}`);
+    }
+  }
+  const userAgentMode = ["default", "bugbounty", "mobile", "custom"].includes(input.userAgentMode) ? input.userAgentMode : "default";
+  const customUserAgent = String(input.customUserAgent || "").trim();
+  if (userAgentMode === "custom" && (!customUserAgent || customUserAgent.length > 300 || /[\r\n\0]/.test(customUserAgent))) {
+    throw new Error("Custom User-Agent must be 1-300 printable characters without line breaks.");
+  }
+  return {
+    id: /^[a-z0-9-]{4,80}$/i.test(String(input.id || "")) ? input.id : `profile-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
+    name: String(input.name || "Untitled scope").trim().slice(0, 80) || "Untitled scope",
+    enabled: input.enabled !== false,
+    roots,
+    includeHosts,
+    excludeHosts,
+    manualOrigins: [...new Set(manualOrigins)].slice(0, 50),
+    scanSubdomains: input.scanSubdomains !== false,
+    maxSubdomains: Math.min(20, Math.max(0, Number(input.maxSubdomains) || 5)),
+    requestBudget: Math.min(1000, Math.max(40, Number(input.requestBudget) || 200)),
+    userAgentMode,
+    customUserAgent: userAgentMode === "custom" ? customUserAgent : "",
+    updatedAt: Date.now()
+  };
+}
+
+async function saveScopeProfile(input) {
+  const profile = validateScopeProfile(input);
+  const profiles = await getScopeProfiles();
+  const index = profiles.findIndex((entry) => entry.id === profile.id);
+  if (index >= 0) profiles[index] = profile;
+  else profiles.push(profile);
+  if (!await setWithQuotaRecovery({ scopeProfiles: profiles.slice(0, 50) }, ["scopeProfiles", "customCheckPacks"])) throw new Error("Storage is full. Run storage cleanup and try again.");
+  await syncUserAgentRules(profiles);
+  return profiles.map(publicProfile);
+}
+
+async function deleteScopeProfile(profileId) {
+  const profiles = (await getScopeProfiles()).filter((profile) => profile.id !== profileId);
+  if (!await setWithQuotaRecovery({ scopeProfiles: profiles }, ["scopeProfiles", "customCheckPacks"])) throw new Error("Storage is full. Run storage cleanup and try again.");
+  await syncUserAgentRules(profiles);
+  return profiles.map(publicProfile);
+}
+
+function findProfileForHost(hostname, profiles) {
+  return (profiles || [])
+    .filter((profile) => profile.enabled && profile.roots.some((root) => domainMatchesPattern(hostname, root)))
+    .sort((left, right) => matchingProfileRoot(hostname, right).length - matchingProfileRoot(hostname, left).length)[0] || null;
+}
+
+function matchingProfileRoot(hostname, profile) {
+  const matches = (profile?.roots || [])
+    .map((root) => root.replace(/^\*\./, ""))
+    .filter((root) => domainMatchesPattern(hostname, root))
+    .sort((left, right) => right.length - left.length);
+  return matches[0] || getScopeRoot(hostname);
+}
+
+function isUrlAllowedByProfile(url, scopeRoot, profile = null) {
+  if (!url || !/^https?:$/.test(url.protocol) || !isHostInScope(url.hostname, scopeRoot)) return false;
+  if (!profile) return true;
+  if (profile.excludeHosts.some((pattern) => domainMatchesPattern(url.hostname, pattern))) return false;
+  if (!profile.includeHosts.length) return true;
+  if (url.hostname === scopeRoot) return true;
+  if (profile.includeHosts.some((pattern) => domainMatchesPattern(url.hostname, pattern))) return true;
+  return profile.manualOrigins.some((origin) => new URL(origin).hostname === url.hostname);
+}
+
+function userAgentForProfile(profile) {
+  if (!profile || profile.userAgentMode === "default") return "";
+  return profile.userAgentMode === "custom" ? profile.customUserAgent : USER_AGENT_PRESETS[profile.userAgentMode] || "";
+}
+
+async function syncUserAgentRules(profiles = null) {
+  if (!chrome.declarativeNetRequest?.getDynamicRules) return;
+  const current = await chrome.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = current.map((rule) => rule.id).filter((id) => id >= USER_AGENT_RULE_START && id <= USER_AGENT_RULE_END);
+  const sourceProfiles = profiles || await getScopeProfiles();
+  const addRules = [];
+  for (const profile of sourceProfiles) {
+    const value = userAgentForProfile(profile);
+    if (!profile.enabled || !value || addRules.length >= USER_AGENT_RULE_END - USER_AGENT_RULE_START) continue;
+    const roots = [...new Set(profile.roots)];
+    if (!roots.length) continue;
+    const excluded = [...new Set(profile.excludeHosts.map((host) => host.replace(/^\*\./, "")))];
+    for (const root of roots) {
+      if (addRules.length >= USER_AGENT_RULE_END - USER_AGENT_RULE_START) break;
+      const wildcard = root.startsWith("*.");
+      const domain = root.replace(/^\*\./, "");
+      const condition = wildcard
+        ? { regexFilter: `^https?://(?:[^./]+\\.)+${domain.replace(/\./g, "\\.")}(?::\\d+)?/` }
+        : { requestDomains: [domain] };
+      if (excluded.length) condition.excludedRequestDomains = excluded;
+      addRules.push({
+        id: USER_AGENT_RULE_START + addRules.length,
+        priority: 100 + domain.split(".").length,
+        action: { type: "modifyHeaders", requestHeaders: [{ header: "user-agent", operation: "set", value }] },
+        condition
+      });
+    }
+  }
+  await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+}
+
+async function getCustomPacks() {
+  const stored = await chrome.storage.local.get("customCheckPacks");
+  return Array.isArray(stored.customCheckPacks) ? stored.customCheckPacks : [];
+}
+
+function validateSafeRegex(pattern) {
+  const value = String(pattern || "");
+  if (!value || value.length > 200) throw new Error("Regex patterns must be 1-200 characters.");
+  if (/\\[1-9]|\(\?<?[=!]|\([^)]*[+*][^)]*\)[+*{]/.test(value)) throw new Error("Regex uses a disallowed high-risk construct.");
+  try { new RegExp(value, "i"); } catch { throw new Error("Regex pattern is invalid."); }
+  return value;
+}
+
+function validateCustomPack(input) {
+  if (!input || typeof input !== "object") throw new Error("Check pack must be a JSON object.");
+  if (!Array.isArray(input.checks) || !input.checks.length) throw new Error("Check pack requires at least one check.");
+  const severityValues = new Set(["critical", "high", "medium", "low", "info", "positive"]);
+  const checks = input.checks.slice(0, MAX_CUSTOM_CHECKS).map((check, index) => {
+    const path = String(check.path || "").trim();
+    if (!path.startsWith("/") || path.includes("..") || path.length > 240) throw new Error(`Check ${index + 1}: path must begin with / and may not contain ...`);
+    const matchType = ["contains", "regex", "status", "jsonKeys"].includes(check.matchType) ? check.matchType : "contains";
+    let pattern = check.pattern;
+    if (matchType === "regex") pattern = validateSafeRegex(pattern);
+    else if (matchType === "status") {
+      const statuses = (Array.isArray(pattern) ? pattern : String(pattern || "").split(/[\s,]+/)).map(Number).filter((value) => value >= 100 && value <= 599);
+      if (!statuses.length) throw new Error(`Check ${index + 1}: add at least one valid HTTP status.`);
+      pattern = [...new Set(statuses)];
+    } else if (matchType === "jsonKeys") {
+      const keys = (Array.isArray(pattern) ? pattern : String(pattern || "").split(/[\s,]+/)).map(String).filter(Boolean);
+      if (!keys.length) throw new Error(`Check ${index + 1}: add JSON keys.`);
+      pattern = keys.slice(0, 20);
+    } else {
+      pattern = String(pattern || "").slice(0, 300);
+      if (!pattern) throw new Error(`Check ${index + 1}: contains pattern is empty.`);
+    }
+    return {
+      id: String(check.id || `check-${index + 1}`).replace(/[^a-z0-9-]/gi, "-").slice(0, 80),
+      path,
+      title: String(check.title || `Custom check ${index + 1}`).slice(0, 120),
+      severity: severityValues.has(check.severity) ? check.severity : "medium",
+      checkpoint: "custom-check",
+      matchType,
+      pattern
+    };
+  });
+  return {
+    id: /^[a-z0-9-]{4,80}$/i.test(String(input.id || "")) ? input.id : `pack-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
+    name: String(input.name || "Custom checks").trim().slice(0, 100) || "Custom checks",
+    enabled: input.enabled !== false,
+    checks,
+    updatedAt: Date.now()
+  };
+}
+
+async function saveCustomPack(input) {
+  const pack = validateCustomPack(input);
+  const packs = await getCustomPacks();
+  const totalOtherChecks = packs.filter((entry) => entry.id !== pack.id).reduce((sum, entry) => sum + entry.checks.length, 0);
+  if (totalOtherChecks + pack.checks.length > MAX_CUSTOM_CHECKS) throw new Error(`A maximum of ${MAX_CUSTOM_CHECKS} custom checks is allowed.`);
+  const index = packs.findIndex((entry) => entry.id === pack.id);
+  if (index >= 0) packs[index] = pack;
+  else packs.push(pack);
+  if (packs.length > MAX_CUSTOM_PACKS) throw new Error(`A maximum of ${MAX_CUSTOM_PACKS} packs is allowed.`);
+  if (!await setWithQuotaRecovery({ customCheckPacks: packs }, ["scopeProfiles", "customCheckPacks"])) throw new Error("Storage is full. Run storage cleanup and try again.");
+  return packs;
+}
+
+async function deleteCustomPack(packId) {
+  const packs = (await getCustomPacks()).filter((pack) => pack.id !== packId);
+  if (!await setWithQuotaRecovery({ customCheckPacks: packs }, ["scopeProfiles", "customCheckPacks"])) throw new Error("Storage is full. Run storage cleanup and try again.");
+  return packs;
+}
+
+function getJsonValue(document, dottedKey) {
+  return String(dottedKey).split(".").reduce((value, key) => value && Object.prototype.hasOwnProperty.call(value, key) ? value[key] : undefined, document);
+}
+
+function compileCustomChecks(packs) {
+  return (packs || []).filter((pack) => pack.enabled).flatMap((pack) => pack.checks.map((check) => ({
+    ...check,
+    custom: true,
+    id: `custom-${pack.id}-${check.id}`.slice(0, 120),
+    test: ({ text, response }) => {
+      if (check.matchType === "contains") return text.toLowerCase().includes(String(check.pattern).toLowerCase());
+      if (check.matchType === "regex") return new RegExp(check.pattern, "i").test(text);
+      if (check.matchType === "status") return check.pattern.includes(response.status);
+      try {
+        const document = JSON.parse(text);
+        return check.pattern.every((key) => getJsonValue(document, key) !== undefined);
+      } catch {
+        return false;
+      }
+    }
+  })));
+}
+
+async function ingestDevtoolsEndpoints(tabId, entries) {
+  if (!Number.isInteger(tabId)) throw new Error("Invalid inspected tab.");
+  const tab = await chrome.tabs.get(tabId);
+  if (!isWebUrl(tab.url)) throw new Error("The inspected tab is not HTTP or HTTPS.");
+  const pageUrl = new URL(tab.url);
+  const profiles = await getScopeProfiles();
+  const profile = findProfileForHost(pageUrl.hostname, profiles);
+  const scopeRoot = profile ? matchingProfileRoot(pageUrl.hostname, profile) : getScopeRoot(pageUrl.hostname);
+  const records = [];
+  for (const entry of (Array.isArray(entries) ? entries : []).slice(0, 1000)) {
+    try {
+      const url = new URL(entry.url);
+      if (!isUrlAllowedByProfile(url, scopeRoot, profile) || !isLikelyApiEntry(entry, url)) continue;
+      const record = endpointRecord(url, "devtools", "Network panel", {
+        method: entry.method,
+        status: Number(entry.status),
+        mimeType: entry.mimeType
+      });
+      if (record) records.push(record);
+    } catch {
+      // Ignore malformed HAR metadata.
+    }
+  }
+  const endpoints = await mergeEndpointCatalog(scopeRoot, records);
+  return { scopeRoot, imported: records.length, endpoints };
+}
+
+function isLikelyApiEntry(entry, url) {
+  return ["xhr", "fetch", "websocket"].includes(String(entry.resourceType || "").toLowerCase()) ||
+    /(?:json|graphql|xml)/i.test(String(entry.mimeType || "")) ||
+    /\/(?:api|v\d+|graphql|auth|internal)(?:\/|$)/i.test(url.pathname);
+}
+
+async function getDevtoolsState(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!isWebUrl(tab.url)) return { scopeRoot: "", profile: null, endpoints: [] };
+  const url = new URL(tab.url);
+  const profiles = await getScopeProfiles();
+  const profile = findProfileForHost(url.hostname, profiles);
+  const scopeRoot = profile ? matchingProfileRoot(url.hostname, profile) : getScopeRoot(url.hostname);
+  return { scopeRoot, profile: profile ? publicProfile(profile) : null, endpoints: await getEndpointCatalog(scopeRoot) };
 }
 
 function getScopeRoot(hostname) {
@@ -1004,13 +1688,26 @@ async function getEndpointCatalog(scopeRoot) {
 async function mergeEndpointCatalog(scopeRoot, records) {
   const existing = await getEndpointCatalog(scopeRoot);
   const catalog = new Map(existing.map((record) => [record.url, record]));
-  const uniqueIncoming = new Map((records || []).filter((record) => record?.url).map((record) => [record.url, record]));
+  const uniqueIncoming = new Map();
+  for (const record of records || []) {
+    if (!record?.url) continue;
+    const grouped = uniqueIncoming.get(record.url) || { ...record, sources: new Set(), sourcePaths: new Set(), methods: new Set(), statusCodes: new Set(), mimeTypes: new Set() };
+    if (record.source) grouped.sources.add(record.source);
+    if (record.sourcePath) grouped.sourcePaths.add(record.sourcePath);
+    if (record.method && record.method !== "UNKNOWN") grouped.methods.add(record.method);
+    if (Number.isInteger(record.status)) grouped.statusCodes.add(record.status);
+    if (record.mimeType) grouped.mimeTypes.add(record.mimeType);
+    uniqueIncoming.set(record.url, grouped);
+  }
   const now = Date.now();
 
   for (const record of uniqueIncoming.values()) {
     const previous = catalog.get(record.url);
-    const sources = new Set([...(previous?.sources || []), record.source].filter(Boolean));
-    const sourcePaths = new Set([...(previous?.sourcePaths || []), record.sourcePath].filter(Boolean));
+    const sources = new Set([...(previous?.sources || []), ...record.sources]);
+    const sourcePaths = new Set([...(previous?.sourcePaths || []), ...record.sourcePaths]);
+    const methods = new Set([...(previous?.methods || []), ...record.methods]);
+    const statusCodes = new Set([...(previous?.statusCodes || []), ...record.statusCodes]);
+    const mimeTypes = new Set([...(previous?.mimeTypes || []), ...record.mimeTypes]);
     catalog.set(record.url, {
       url: record.url,
       origin: record.origin,
@@ -1018,6 +1715,9 @@ async function mergeEndpointCatalog(scopeRoot, records) {
       path: record.path,
       sources: [...sources].slice(0, 10),
       sourcePaths: [...sourcePaths].slice(0, 10),
+      methods: [...methods].sort().slice(0, 20),
+      statusCodes: [...statusCodes].sort((left, right) => left - right).slice(0, 20),
+      mimeTypes: [...mimeTypes].sort().slice(0, 20),
       firstSeen: previous?.firstSeen || now,
       lastSeen: now,
       seenCount: (previous?.seenCount || 0) + 1
@@ -1027,13 +1727,34 @@ async function mergeEndpointCatalog(scopeRoot, records) {
   const updated = [...catalog.values()]
     .sort((left, right) => right.lastSeen - left.lastSeen || left.url.localeCompare(right.url))
     .slice(0, MAX_ENDPOINT_CATALOG);
-  await chrome.storage.local.set({ [endpointCatalogKey(scopeRoot)]: updated });
-  return updated;
+  const key = endpointCatalogKey(scopeRoot);
+  const bounded = fitCatalogToByteLimit(key, updated, ENDPOINT_CATALOG_BYTE_LIMIT);
+  const stored = await setWithQuotaRecovery({ [key]: bounded }, [key]);
+  if (stored) return bounded;
+
+  let fallback = bounded;
+  while (fallback.length > 50) {
+    fallback = fallback.slice(0, Math.ceil(fallback.length / 2));
+    if (await setWithQuotaRecovery({ [key]: fallback }, [key])) return fallback;
+  }
+  return existing;
+}
+
+function fitCatalogToByteLimit(key, records, byteLimit) {
+  const output = [];
+  let bytes = storageValueBytes(key, []);
+  for (const record of records) {
+    const recordBytes = storageValueBytes("", record) + 1;
+    if (bytes + recordBytes > byteLimit) break;
+    output.push(record);
+    bytes += recordBytes;
+  }
+  return output;
 }
 
 async function clearEndpointCatalog(scopeRoot) {
   if (!scopeRoot || !/^[a-z0-9.:[\]-]+$/i.test(scopeRoot)) throw new Error("Invalid endpoint scope.");
-  await chrome.storage.local.set({ [endpointCatalogKey(scopeRoot)]: [] });
+  await chrome.storage.local.remove(endpointCatalogKey(scopeRoot));
 }
 
 function cacheKey(origin) {

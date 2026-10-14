@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Exposure Check Settings</title>
+    <link rel="stylesheet" href="options.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand-mark" aria-hidden="true">EC</div>
+      <div>
+        <h1>Exposure Check Settings</h1>
+        <p>Authorized recon scopes, request budgets, User-Agent rules, and custom check packs.</p>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="sidebar" aria-label="Configuration navigation">
+        <div class="side-heading">
+          <h2>Scope profiles</h2>
+          <button id="newProfile" class="icon-button" type="button" aria-label="Create scope profile">+</button>
+        </div>
+        <div id="profileList" class="item-list"></div>
+        <div class="side-heading packs-heading">
+          <h2>Custom packs</h2>
+          <button id="newPack" class="icon-button" type="button" aria-label="Create custom pack">+</button>
+        </div>
+        <div id="packList" class="item-list"></div>
+        <section class="storage-card" aria-labelledby="storageTitle">
+          <div class="storage-heading"><h2 id="storageTitle">Local storage</h2><strong id="storagePercent">0%</strong></div>
+          <div class="storage-meter" aria-hidden="true"><span id="storageBar"></span></div>
+          <p id="storageUsage">Calculating usage...</p>
+          <p id="storageDetails" class="storage-details"></p>
+          <button id="cleanupStorage" type="button">Clean old scan data</button>
+        </section>
+      </aside>
+
+      <div class="content">
+        <section id="profileEditor" class="card" aria-labelledby="profileTitle">
+          <div class="card-heading">
+            <div>
+              <span class="eyebrow">RECON SCOPE</span>
+              <h2 id="profileTitle">New scope profile</h2>
+            </div>
+            <label class="switch-label"><input id="profileEnabled" type="checkbox" checked> Enabled</label>
+          </div>
+          <form id="profileForm">
+            <input id="profileId" type="hidden">
+            <div class="field-grid two">
+              <label>Name<input id="profileName" required maxlength="80" placeholder="HackerOne Program"></label>
+              <label>Root domains<textarea id="profileRoots" required rows="3" placeholder="example.com&#10;*.example.org"></textarea><small>One per line. These define the authorization boundary.</small></label>
+            </div>
+            <div class="field-grid two">
+              <label>Include hosts<textarea id="profileIncludes" rows="3" placeholder="api.example.com&#10;*.staging.example.com"></textarea><small>Optional allow filter. Blank permits discovered hosts under the roots.</small></label>
+              <label>Exclude hosts<textarea id="profileExcludes" rows="3" placeholder="billing.example.com"></textarea><small>Always wins over include rules and User-Agent rules.</small></label>
+            </div>
+            <label>Manual origins<textarea id="profileOrigins" rows="3" placeholder="https://api.example.com&#10;https://staging.example.com:8443"></textarea><small>Known origins are scanned even when the page does not link to them.</small></label>
+            <div class="field-grid three compact-fields">
+              <label class="check-field"><input id="profileSubdomains" type="checkbox" checked> Scan related subdomains</label>
+              <label>Maximum subdomains<input id="profileMaxSubdomains" type="number" min="0" max="20" value="5"></label>
+              <label>Path request budget<input id="profileBudget" type="number" min="40" max="1000" value="200"><small>Caps active path, baseline, and OpenAPI checks. Already-loaded page assets are separate.</small></label>
+            </div>
+            <fieldset>
+              <legend>User-Agent override</legend>
+              <div class="field-grid two">
+                <label>Mode<select id="profileUaMode"><option value="default">Browser default</option><option value="bugbounty">Bug bounty desktop</option><option value="mobile">Security research mobile</option><option value="custom">Custom</option></select></label>
+                <label>Custom User-Agent<input id="profileCustomUa" maxlength="300" placeholder="Mozilla/5.0 ... SecurityResearch/contact@example.com" disabled></label>
+              </div>
+              <p class="notice">The override applies only to profile root domains and excludes configured hosts. It is not an official HackerOne identifier.</p>
+            </fieldset>
+            <div class="form-actions">
+              <button class="primary" type="submit">Save profile</button>
+              <button id="deleteProfile" class="danger" type="button" disabled>Delete profile</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="packEditor" class="card" aria-labelledby="packTitle" hidden>
+          <div class="card-heading">
+            <div><span class="eyebrow">DATA-ONLY RULES</span><h2 id="packTitle">Custom check pack</h2></div>
+          </div>
+          <p class="notice">Packs support <code>contains</code>, bounded <code>regex</code>, <code>status</code>, and <code>jsonKeys</code>. They cannot execute JavaScript.</p>
+          <label>Pack JSON<textarea id="packJson" class="code-editor" rows="22" spellcheck="false"></textarea></label>
+          <div class="form-actions">
+            <button id="savePack" class="primary" type="button">Validate & save pack</button>
+            <button id="deletePack" class="danger" type="button" disabled>Delete pack</button>
+          </div>
+        </section>
+
+        <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+      </div>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>
